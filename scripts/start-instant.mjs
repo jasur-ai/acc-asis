@@ -84,6 +84,7 @@ function loadAllUsersDb() {
       contactThreads: parsed && typeof parsed.contactThreads === 'object' ? parsed.contactThreads : {},
       contactTelegramMap: parsed && typeof parsed.contactTelegramMap === 'object' ? parsed.contactTelegramMap : {},
       botContactPending: parsed && typeof parsed.botContactPending === 'object' ? parsed.botContactPending : {},
+      demoAccount: parsed && typeof parsed.demoAccount === 'object' ? parsed.demoAccount : null,
     };
   } catch {
     return {
@@ -95,6 +96,7 @@ function loadAllUsersDb() {
       contactThreads: {},
       contactTelegramMap: {},
       botContactPending: {},
+      demoAccount: null,
     };
   }
 }
@@ -105,6 +107,365 @@ function saveAllUsersDb(db) {
   } catch (e) {
     console.error('Users DB save error:', e.message);
   }
+}
+
+// DOIMIY DEMO HISOB (+998 12 345 67 89 | 2FA: 123456789) — Har bir yo'nalishda 3 tadan namuna e'lon bilan!
+const DEMO_PHONE_DISPLAY = '+998 12 345 67 89';
+const DEMO_PASSWORD = '123456789';
+const DEMO_SESSION_PREFIX = 'ACAS_DEMO_PERMANENT_SESSION_123456789';
+
+function isDemoPhoneNumber(phone) {
+  const digits = String(phone || '').replace(/\D/g, '');
+  if (!digits) return false;
+  return digits === '123456789' || digits === '998123456789' || (digits.length <= 13 && digits.endsWith('123456789'));
+}
+
+function isDemoTokenOrRecord(token, rec) {
+  return (
+    String(token || '').startsWith(DEMO_SESSION_PREFIX) ||
+    Boolean(rec?.isDemo) ||
+    Boolean(rec?.session?.isDemo)
+  );
+}
+
+const DEMO_UZ_MONTHS = ['yanvar', 'fevral', 'mart', 'aprel', 'may', 'iyun', 'iyul', 'avgust', 'sentabr', 'oktabr', 'noyabr', 'dekabr'];
+
+function formatDemoUzDate(offsetDays) {
+  const now = new Date();
+  const base = new Date(now.getFullYear(), now.getMonth(), now.getDate() + offsetDays);
+  const mLower = DEMO_UZ_MONTHS[base.getMonth()];
+  const mCap = mLower.charAt(0).toUpperCase() + mLower.slice(1);
+  return {
+    daysRemaining: offsetDays,
+    label: `${base.getDate()}-${mLower}`,
+    monthYear: `${mCap} ${base.getFullYear()}`,
+  };
+}
+
+function buildDemoDataset() {
+  const d3 = formatDemoUzDate(3);
+  const d4 = formatDemoUzDate(4);
+  const d6 = formatDemoUzDate(6);
+  const d7 = formatDemoUzDate(7);
+  const d9 = formatDemoUzDate(9);
+  const d10 = formatDemoUzDate(10);
+  const d12 = formatDemoUzDate(12);
+  const d14 = formatDemoUzDate(14);
+  const d15 = formatDemoUzDate(15);
+  const d16 = formatDemoUzDate(16);
+  const d18 = formatDemoUzDate(18);
+  const d20 = formatDemoUzDate(20);
+  const d21 = formatDemoUzDate(21);
+  const d24 = formatDemoUzDate(24);
+  const d30 = formatDemoUzDate(30);
+
+  const folders = [
+    { id: 'all', title: 'Barcha kanallar va guruhlar', chatsCount: 8 },
+    { id: 'folder_demo_edu', title: 'Talaba & Grantlar', chatsCount: 3 },
+    { id: 'folder_demo_it', title: 'IT & Hackathon', chatsCount: 2 },
+    { id: 'folder_demo_sci', title: 'Ilmiy Jurnallar', chatsCount: 2 },
+    { id: 'folder_demo_vol', title: 'Volontyorlik', chatsCount: 1 },
+    { id: 'smart_channels', title: 'Faqat Kanallar', chatsCount: 6 },
+    { id: 'smart_groups', title: 'Faqat Guruhlar', chatsCount: 2 },
+  ];
+
+  const chats = [
+    { id: 'chat_demo_zakovat', title: 'Toshkent Zakovat Klubi', username: 'demo_zakovat_club', isChannel: true, chatsCount: 1, folders: ['all', 'folder_demo_edu', 'smart_channels'] },
+    { id: 'chat_demo_itpark', title: 'IT Park Tadbirlar', username: 'demo_itpark_events', isChannel: true, chatsCount: 1, folders: ['all', 'folder_demo_it', 'smart_channels'] },
+    { id: 'chat_demo_oak', title: 'OAK Ilmiy Jurnallar', username: 'demo_oak_jurnallar', isChannel: true, chatsCount: 1, folders: ['all', 'folder_demo_sci', 'smart_channels'] },
+    { id: 'chat_demo_conf', title: 'Xalqaro Ilmiy Anjumanlar', username: 'demo_ilmiy_anjuman', isChannel: true, chatsCount: 1, folders: ['all', 'folder_demo_sci', 'smart_channels'] },
+    { id: 'chat_demo_vol', title: 'Yoshlar Volontyorlik Harakati', username: 'demo_youth_volunteers', isChannel: false, chatsCount: 1, folders: ['all', 'folder_demo_vol', 'smart_groups'] },
+    { id: 'chat_demo_grants', title: 'Global Grants & Scholarships', username: 'demo_grants_uz', isChannel: true, chatsCount: 1, folders: ['all', 'folder_demo_edu', 'smart_channels'] },
+    { id: 'chat_demo_hack', title: 'Uzbekistan Hackathons', username: 'demo_hackathons_uz', isChannel: true, chatsCount: 1, folders: ['all', 'folder_demo_it', 'smart_channels'] },
+    { id: 'chat_demo_comp', title: 'Talabalar Tanlovlar Guruhi', username: 'demo_student_contests', isChannel: false, chatsCount: 1, folders: ['all', 'folder_demo_edu', 'smart_groups'] },
+  ];
+
+  const insights = [
+    // 1. TADBIRLAR (3 ta)
+    {
+      id: 'demo-events-1',
+      moduleId: 'events',
+      category: 'Zakovat',
+      title: 'Toshkent Talabalar Zakovat Qishki Kubogi — Jamoaviy O‘yin',
+      insight: 'Oliygohlar o‘rtasida 6 kishilik jamoalar uchun Zakovat intellektual ligasi. Ro‘yxatdan o‘tish bepul.',
+      daysRemaining: d3.daysRemaining,
+      deadlineFormatted: d3.label,
+      dateFormatted: d3.label,
+      location: 'Toshkent, Yoshlar Ijod Saroyi',
+      organizer: 'Toshkent Zakovat Klubi',
+      channelHandle: 'demo_zakovat_club',
+      channelTitle: 'Toshkent Zakovat Klubi',
+      registrationLink: 'https://t.me/demo_zakovat_club/101',
+      sourceUrl: 'https://t.me/demo_zakovat_club/101',
+    },
+    {
+      id: 'demo-events-2',
+      moduleId: 'events',
+      category: 'Debate',
+      title: 'Tashkent English & Uzbek Debate Forum — Ochiq Sessiya',
+      insight: 'Parlament formatidagi debat turniri va notiqlik mahorati uchrashuvi. Delegatlar uchun arizalar qabuli ochiq.',
+      daysRemaining: d7.daysRemaining,
+      deadlineFormatted: d7.label,
+      dateFormatted: d7.label,
+      location: 'Toshkent / HyFlex',
+      organizer: 'IT Park Tadbirlar',
+      channelHandle: 'demo_itpark_events',
+      channelTitle: 'IT Park Tadbirlar',
+      registrationLink: 'https://t.me/demo_itpark_events/204',
+      sourceUrl: 'https://t.me/demo_itpark_events/204',
+    },
+    {
+      id: 'demo-events-3',
+      moduleId: 'events',
+      category: 'Seminar',
+      title: 'AI & Data Engineering Career Seminar — Amaliy Master-klass',
+      insight: 'Sun’iy intellekt loyihalari va xalqaro IT kompaniyalarga ishga kirish bo‘yicha ochiq seminar-trening.',
+      daysRemaining: d12.daysRemaining,
+      deadlineFormatted: d12.label,
+      dateFormatted: d12.label,
+      location: 'Onlayn / Zoom',
+      organizer: 'IT Park Tadbirlar',
+      channelHandle: 'demo_itpark_events',
+      channelTitle: 'IT Park Tadbirlar',
+      registrationLink: 'https://t.me/demo_itpark_events/215',
+      sourceUrl: 'https://t.me/demo_itpark_events/215',
+    },
+
+    // 2. ILMIY & MAQOLA (3 ta)
+    {
+      id: 'demo-conf-1',
+      moduleId: 'conferences',
+      title: '“Raqamli Iqtisodiyot va AI” OAK Elektron Jurnaliga Maqolalar Qabuli',
+      insight: 'Jurnalning yangi soni uchun iqtisodiyot va axborot texnologiyalari yo‘nalishida bepul ilmiy maqolalar qabul qilinmoqda.',
+      daysRemaining: d15.daysRemaining,
+      deadlineFormatted: d15.label,
+      organizer: 'OAK Ilmiy Jurnallar',
+      journalName: 'Raqamli Iqtisodiyot (OAK)',
+      publishDate: d15.monthYear,
+      submissionType: 'Maqola',
+      scope: 'Xalqaro',
+      feeType: 'Tekin',
+      feeAmount: 'Bepul',
+      extractedFromDigest: false,
+      channelHandle: 'demo_oak_jurnallar',
+      channelTitle: 'OAK Ilmiy Jurnallar',
+      registrationLink: 'https://t.me/demo_oak_jurnallar/305',
+      sourceUrl: 'https://t.me/demo_oak_jurnallar/305',
+    },
+    {
+      id: 'demo-conf-2',
+      moduleId: 'conferences',
+      title: 'Central Asia Scientific Symposium — Xalqaro Konferensiya (Tezis Qabuli)',
+      insight: 'Muhandislik, pedagogika va ijtimoiy fanlar bo‘yicha xalqaro ilmiy-amaliy anjuman. DOI va elektron sertifikat beriladi.',
+      daysRemaining: d9.daysRemaining,
+      deadlineFormatted: d9.label,
+      organizer: 'Xalqaro Ilmiy Anjumanlar',
+      journalName: 'Symposium Proceedings',
+      publishDate: d9.monthYear,
+      submissionType: 'Tezis',
+      scope: 'Xalqaro',
+      feeType: 'Pulli',
+      feeAmount: '90 000 so‘m',
+      extractedFromDigest: true,
+      channelHandle: 'demo_ilmiy_anjuman',
+      channelTitle: 'Xalqaro Ilmiy Anjumanlar',
+      registrationLink: 'https://t.me/demo_ilmiy_anjuman/412',
+      sourceUrl: 'https://t.me/demo_ilmiy_anjuman/412',
+    },
+    {
+      id: 'demo-conf-3',
+      moduleId: 'conferences',
+      title: 'Doktorantlar va Tadqiqotchilar Respublika Konferensiyasi — Avtoreferat & Maqola',
+      insight: 'PhD va magistrantlar uchun ilmiy izlanishlar to‘plamiga maqola va avtoreferat materiallari qabul qilinmoqda.',
+      daysRemaining: d21.daysRemaining,
+      deadlineFormatted: d21.label,
+      organizer: 'OAK Ilmiy Jurnallar',
+      journalName: 'Ilmiy Izlanishlar To‘plami',
+      publishDate: d21.monthYear,
+      submissionType: 'Avtoreferat',
+      scope: 'Mahalliy',
+      feeType: 'Tekin',
+      feeAmount: 'Bepul',
+      extractedFromDigest: false,
+      channelHandle: 'demo_oak_jurnallar',
+      channelTitle: 'OAK Ilmiy Jurnallar',
+      registrationLink: 'https://t.me/demo_oak_jurnallar/318',
+      sourceUrl: 'https://t.me/demo_oak_jurnallar/318',
+    },
+
+    // 3. VOLONTYORLIK (3 ta)
+    {
+      id: 'demo-vol-1',
+      moduleId: 'volunteering',
+      title: 'Global Youth Summit Tashkent — Koordinator va Volontyorlar Qabuli',
+      insight: 'Xalqaro yoshlar sammitini tashkil etishda ko‘ngilli sifatida qatnashing. Xalqaro sertifikat va tavsiyanoma beriladi.',
+      daysRemaining: d4.daysRemaining,
+      deadlineFormatted: d4.label,
+      eventDates: d4.label,
+      quotaLimit: '40 nafar',
+      requirements: 'Ingliz tili B1+, 17-26 yosh',
+      channelHandle: 'demo_youth_volunteers',
+      channelTitle: 'Yoshlar Volontyorlik Harakati',
+      registrationLink: 'https://t.me/demo_youth_volunteers/502',
+      sourceUrl: 'https://t.me/demo_youth_volunteers/502',
+    },
+    {
+      id: 'demo-vol-2',
+      moduleId: 'volunteering',
+      title: 'Digital Skills Week 2026 — Mentor va Tashkiliy Jamoa Volontyorligi',
+      insight: 'IT forum mehmonlarini kutib olish, media va logistika yo‘nalishlarida volontyorlik amaliyoti.',
+      daysRemaining: d10.daysRemaining,
+      deadlineFormatted: d10.label,
+      eventDates: d10.label,
+      quotaLimit: '25 nafar',
+      requirements: 'Mas’uliyatli talabalar',
+      channelHandle: 'demo_youth_volunteers',
+      channelTitle: 'Yoshlar Volontyorlik Harakati',
+      registrationLink: 'https://t.me/demo_youth_volunteers/510',
+      sourceUrl: 'https://t.me/demo_youth_volunteers/510',
+    },
+    {
+      id: 'demo-vol-3',
+      moduleId: 'volunteering',
+      title: 'EcoCampus Uzbekistan — Ekologik Loyiha Volontyorlari Tanlovi',
+      insight: 'Oliygohlar hududida yashil tashabbuslar va talabalar eko-loyihalarini muvofiqlashtirish uchun ko‘ngillilar jamoasi.',
+      daysRemaining: d18.daysRemaining,
+      deadlineFormatted: d18.label,
+      eventDates: d18.label,
+      quotaLimit: '60 nafar',
+      requirements: 'Ochiq qabul (16-28 yosh)',
+      channelHandle: 'demo_youth_volunteers',
+      channelTitle: 'Yoshlar Volontyorlik Harakati',
+      registrationLink: 'https://t.me/demo_youth_volunteers/521',
+      sourceUrl: 'https://t.me/demo_youth_volunteers/521',
+    },
+
+    // 4. STIPENDIYA & EXCHANGE (3 ta)
+    {
+      id: 'demo-sch-1',
+      moduleId: 'scholarships',
+      programType: 'Stipendiya',
+      title: 'DAAD EPOS Master & PhD Scholarship — Germaniyada To‘liq Ta’lim',
+      insight: 'Germaniya universitetlarida magistratura va doktorantura bosqichi uchun oylik €992 stipendiya hamda aviabilet xarajatlari.',
+      daysRemaining: d24.daysRemaining,
+      deadlineFormatted: d24.label,
+      country: 'Germaniya',
+      stipendAmount: '€992/oy (To‘liq)',
+      requirements: 'Bakalavr diplomi, IELTS 6.5+',
+      channelHandle: 'demo_grants_uz',
+      channelTitle: 'Global Grants & Scholarships',
+      registrationLink: 'https://t.me/demo_grants_uz/601',
+      sourceUrl: 'https://t.me/demo_grants_uz/601',
+    },
+    {
+      id: 'demo-sch-2',
+      moduleId: 'scholarships',
+      programType: 'Grant',
+      title: 'Chevening UK Government Grant — Buyuk Britaniyada 1 Yillik Magistratura',
+      insight: 'Buyuk Britaniyaning yetakchi universitetlarida o‘qish, yashash va borish-kelish xarajatlari 100% qoplanadigan grant dasturi.',
+      daysRemaining: d16.daysRemaining,
+      deadlineFormatted: d16.label,
+      country: 'Buyuk Britaniya',
+      stipendAmount: '100% Grant',
+      requirements: '2 yil tajriba, yetakchilik',
+      channelHandle: 'demo_grants_uz',
+      channelTitle: 'Global Grants & Scholarships',
+      registrationLink: 'https://t.me/demo_grants_uz/614',
+      sourceUrl: 'https://t.me/demo_grants_uz/614',
+    },
+    {
+      id: 'demo-sch-3',
+      moduleId: 'scholarships',
+      programType: 'Exchange',
+      title: 'Erasmus+ Semester Exchange — Polsha va Italiyada 1 Semestr Almashinuv',
+      insight: 'Bakalavr va magistratura talabalari uchun Yevropa universitetlarida almashinuv dasturi va oylik €850 stipendiya.',
+      daysRemaining: d30.daysRemaining,
+      deadlineFormatted: d30.label,
+      country: 'Polsha & Italiya',
+      stipendAmount: '€850/oy + Yo‘l haqi',
+      requirements: 'GPA 3.2+, B2 Ingliz tili',
+      channelHandle: 'demo_grants_uz',
+      channelTitle: 'Global Grants & Scholarships',
+      registrationLink: 'https://t.me/demo_grants_uz/629',
+      sourceUrl: 'https://t.me/demo_grants_uz/629',
+    },
+
+    // 5. MUSOBAQA & TANLOV (3 ta)
+    {
+      id: 'demo-comp-1',
+      moduleId: 'competitions',
+      compType: 'Hackathon',
+      category: 'Hackathon',
+      title: 'AI & FinTech Open Hackathon — 48 Soatlik Jamoaviy Musobaqa',
+      insight: 'Dasturchi, dizayner va mahsulot menejerlari uchun sun’iy intellekt yechimlari bo‘yicha respublika xakatoni. Ariza qabuli ochiq.',
+      daysRemaining: d6.daysRemaining,
+      deadlineFormatted: d6.label,
+      currentStage: 'Respublika bosqichi',
+      prizePool: '120 mln so‘m mukofot jamg‘armasi',
+      stageOrder: 'Saralash → 48 soatlik Final',
+      requiredDocs: 'Jamoaviy ariza va loyiha g‘oyasi',
+      channelHandle: 'demo_hackathons_uz',
+      channelTitle: 'Uzbekistan Hackathons',
+      registrationLink: 'https://t.me/demo_hackathons_uz/701',
+      sourceUrl: 'https://t.me/demo_hackathons_uz/701',
+    },
+    {
+      id: 'demo-comp-2',
+      moduleId: 'competitions',
+      compType: 'Olimpiada',
+      category: 'Olimpiada',
+      title: 'ICPC Uzbekistan Algorithmic Olympiad — Talabalar Dasturlash Olimpiadasi',
+      insight: 'Oliygohlararo algoritmlar va sport dasturlash olimpiadasining navbatdagi saralash bosqichiga ro‘yxatdan o‘tish davom etmoqda.',
+      daysRemaining: d14.daysRemaining,
+      deadlineFormatted: d14.label,
+      currentStage: 'Respublika bosqichi',
+      prizePool: 'Xalqaro final yo‘llanmasi va noutbuklar',
+      stageOrder: 'OTM saralash → Respublika Final',
+      requiredDocs: '3 kishilik jamoa anketasi',
+      channelHandle: 'demo_hackathons_uz',
+      channelTitle: 'Uzbekistan Hackathons',
+      registrationLink: 'https://t.me/demo_hackathons_uz/712',
+      sourceUrl: 'https://t.me/demo_hackathons_uz/712',
+    },
+    {
+      id: 'demo-comp-3',
+      moduleId: 'competitions',
+      compType: 'Tanlov',
+      category: 'Tanlov',
+      title: 'Talaba Startap va Innovatsion Loyihalar Tanlovi — Grant Bosqichi',
+      insight: 'Talabalarning eng yaxshi startap va ijtimoiy biznes g‘oyalarini moliyalashtirish tanloviga arizalar qabuli boshlandi.',
+      daysRemaining: d20.daysRemaining,
+      deadlineFormatted: d20.label,
+      currentStage: 'Universitet bosqichi',
+      prizePool: '45 mln so‘mgacha grant',
+      stageOrder: 'Universitet bosqichi → Respublika bosqichi',
+      requiredDocs: 'Taqdimot (Pitch Deck) va ariza',
+      channelHandle: 'demo_student_contests',
+      channelTitle: 'Talabalar Tanlovlar Guruhi',
+      registrationLink: 'https://t.me/demo_student_contests/803',
+      sourceUrl: 'https://t.me/demo_student_contests/803',
+    },
+  ];
+
+  return { folders, chats, insights };
+}
+
+function ensurePermanentDemoSeedInDb() {
+  const db = loadAllUsersDb();
+  const demo = buildDemoDataset();
+  db.demoAccount = {
+    isDemo: true,
+    phoneNumber: DEMO_PHONE_DISPLAY,
+    twoFactorPassword: DEMO_PASSWORD,
+    firstName: 'Demo Hisob',
+    username: 'acc_asis_demo',
+    folders: demo.folders,
+    chats: demo.chats,
+    insights: demo.insights,
+    updatedAt: Date.now(),
+  };
+  saveAllUsersDb(db);
+  return db.demoAccount;
 }
 
 function todayKey() {
@@ -373,10 +734,10 @@ function loadUserSession(userKey, _clientSecret = '', incomingSessionString = ''
       return match;
     }
   }
-  // Lokal kompyuterda (localhost:4000) bitta foydalanuvchi ishlaganda userKey o'zgarsa ham mavjud lokal sessiyani yo'qotmaymiz
+  // Lokal kompyuterda (localhost:4000) bitta foydalanuvchi ishlaganda userKey o'zgarsa ham mavjud lokal sessiyani yo'qotmaymiz (Demo bundan mustasno)
   if (!process.env.RENDER) {
     const allLocalUsers = Object.values(db.users).filter(
-      (u) => u && u.sessionString && !revokedTokensSet.has(u.sessionString)
+      (u) => u && u.sessionString && !isDemoTokenOrRecord(u.sessionString, u) && !revokedTokensSet.has(u.sessionString)
     );
     if (allLocalUsers.length >= 1) {
       const single = allLocalUsers[0];
@@ -415,21 +776,23 @@ function saveUserSession(userKey, data) {
     updatedAt: Date.now(),
   };
   db.users[userKey] = merged;
-  const s = merged.session || {};
-  upsertUserRegistry(db, {
-    userKey,
-    telegramId: s.telegramId || '',
-    phoneNumber: s.phoneNumber || '',
-    firstName: s.firstName || '',
-    username: s.username || '',
-    hasUsedMiniApp: true,
-    authStatus: 'connected',
-    channelsCount: Array.isArray(merged.chats) && merged.chats.length > 0 ? merged.chats.length : s.connectedChannelsCount,
-    foldersCount: Array.isArray(merged.folders) ? merged.folders.length : undefined,
-    insightsCount: Array.isArray(merged.insights) ? merged.insights.length : undefined,
-    savedRemindersCount: Array.isArray(merged.savedReminders) ? merged.savedReminders.length : undefined,
-    lastSeenAt: Date.now(),
-  });
+  if (!isDemoTokenOrRecord(merged.sessionString, merged)) {
+    const s = merged.session || {};
+    upsertUserRegistry(db, {
+      userKey,
+      telegramId: s.telegramId || '',
+      phoneNumber: s.phoneNumber || '',
+      firstName: s.firstName || '',
+      username: s.username || '',
+      hasUsedMiniApp: true,
+      authStatus: 'connected',
+      channelsCount: Array.isArray(merged.chats) && merged.chats.length > 0 ? merged.chats.length : s.connectedChannelsCount,
+      foldersCount: Array.isArray(merged.folders) ? merged.folders.length : undefined,
+      insightsCount: Array.isArray(merged.insights) ? merged.insights.length : undefined,
+      savedRemindersCount: Array.isArray(merged.savedReminders) ? merged.savedReminders.length : undefined,
+      lastSeenAt: Date.now(),
+    });
+  }
   saveAllUsersDb(db);
 }
 
@@ -602,7 +965,7 @@ function isAuthKeyUnregisteredError(err) {
 }
 
 async function purgeDeadSessionToken(deadToken) {
-  if (!deadToken) return;
+  if (!deadToken || String(deadToken).startsWith(DEMO_SESSION_PREFIX)) return;
   revokedTokensSet.add(deadToken);
   for (const [k, conn] of userClientsMap.entries()) {
     if (conn && conn.sessionString === deadToken) {
@@ -646,6 +1009,13 @@ async function purgeDeadSessionToken(deadToken) {
 function clearUserSession(userKey, extra = {}) {
   const { sessionString = '', telegramId = '' } = extra;
   const db = loadAllUsersDb();
+  if (isDemoTokenOrRecord(sessionString, userKey ? db.users?.[userKey] : null)) {
+    if (userKey && db.users?.[userKey]) {
+      delete db.users[userKey];
+      saveAllUsersDb(db);
+    }
+    return;
+  }
   const deadTokens = new Set();
   const keysToDelete = new Set();
 
@@ -964,8 +1334,25 @@ async function deliverAdminContactReply(tgBase, { threadId = '', text = '' } = {
   };
 }
 
+function buildStartGuideText(safeName) {
+  return [
+    `<b>acc.asis — Foydalanish Qo‘llanmasi</b>`,
+    ``,
+    `Salom, <b>${safeName}</b>. Agent Telegram kanallaringizdagi e’lonlarni 5 ta yo‘nalishda (Tadbirlar, Ilmiy maqolalar, Volontyorlik, Stipendiyalar, Musobaqalar) saralab beradi.`,
+    ``,
+    `<b>Boshlash tartibi:</b>`,
+    `1. Pastdagi <b>acc.asis Mini Appni Ochish</b> tugmasini bosing.`,
+    `2. O‘z Telegram raqamingiz, kelgan kod va <b>2FA parolingiz</b> bilan kiring.`,
+    `3. Yoki hoziroq <b>Demo hisob</b> orqali tizimni sinab ko‘ring:`,
+    `   • Raqam: <code>12 345 67 89</code>`,
+    `   • 2FA parol: <code>123456789</code>`,
+    `4. <b>Profil</b>dan kerakli papka/kanallar va yo‘nalishlarni sozlang.`,
+    `5. Muhim e’lonlarda <b>Eslatma</b>ni bosing — barchasi <b>Kalendar</b>da saqlanadi.`,
+  ].join('\n');
+}
+
 async function handleBotUpdate(tgBase, upd) {
-  const fullReplyMarkup = {
+  const guideReplyMarkup = {
     inline_keyboard: [
       [
         {
@@ -975,25 +1362,13 @@ async function handleBotUpdate(tgBase, upd) {
       ],
       [
         { text: '5 ta Yo‘nalish', callback_data: 'show_modules' },
-        { text: '2FA Qoidasi', callback_data: 'show_security' },
+        { text: 'Muallif bilan aloqa', callback_data: 'start_contact' },
       ],
     ],
   };
 
-  const shortReplyMarkup = {
-    inline_keyboard: [
-      [
-        {
-          text: 'acc.asis Mini Appni Ochish',
-          web_app: { url: PUBLIC_MINI_APP_URL },
-        },
-      ],
-      [
-        { text: '5 ta Yo‘nalish', callback_data: 'show_modules' },
-        { text: 'Batafsil Tanishtiruv', callback_data: 'show_full_intro' },
-      ],
-    ],
-  };
+  const fullReplyMarkup = guideReplyMarkup;
+  const shortReplyMarkup = guideReplyMarkup;
 
   const msg = upd.message;
   if (msg && typeof msg.text === 'string') {
@@ -1033,22 +1408,15 @@ async function handleBotUpdate(tgBase, upd) {
       const forceFirst = arg === 'first' || arg === 'full' || arg === 'intro';
 
       if (visitor.isFirstStart || forceFirst) {
-        // 1-marta /start bosilganda: Rasm bilan to'liq tanishtiruv
         await sendFullWelcomeWithPhoto(tgBase, chatId, safeName, fullReplyMarkup);
-      } else {
-        // Keyingi /start larda: Rasmsiz, londa va qisqa xabar!
-        const shortWelcomeHtml = [
-          `<b>acc.asis — Insight Agent tayyor, ${safeName}.</b>`,
-          `Kanallaringizdagi saralangan e’lonlarni ko‘rish va boshqarish uchun Mini Appni oching:`,
-        ].join('\n');
-
-        await tgApiCall(tgBase, 'sendMessage', {
-          chat_id: chatId,
-          text: shortWelcomeHtml,
-          parse_mode: 'HTML',
-          reply_markup: shortReplyMarkup,
-        });
       }
+
+      await tgApiCall(tgBase, 'sendMessage', {
+        chat_id: chatId,
+        text: buildStartGuideText(safeName),
+        parse_mode: 'HTML',
+        reply_markup: guideReplyMarkup,
+      });
       return;
     }
 
@@ -1261,6 +1629,17 @@ async function handleBotUpdate(tgBase, upd) {
       await tgApiCall(tgBase, 'sendMessage', {
         chat_id: chatId,
         text: 'Bekor qilindi.',
+      });
+    } else if (chatId && cq.data === 'start_contact') {
+      const db = loadAllUsersDb();
+      db.botContactPending[String(chatId)] = Date.now();
+      saveAllUsersDb(db);
+      await tgApiCall(tgBase, 'sendMessage', {
+        chat_id: chatId,
+        text: 'Taklif, kamchilik yoki savolingizni yozib yuboring — xabar muallifga yetkaziladi.',
+        reply_markup: {
+          inline_keyboard: [[{ text: 'Bekor qilish', callback_data: 'cancel_contact' }]],
+        },
       });
     } else if (chatId && cq.data === 'show_full_intro') {
       await sendFullWelcomeWithPhoto(tgBase, chatId, safeName, fullReplyMarkup);
@@ -2020,6 +2399,82 @@ async function handleRequest(req, res) {
 
     // Foydalanuvchining userKey yoki sessionString kaliti bo'yicha sessiyani tekshiramiz va tiklaymiz
     const existingSaved = loadUserSession(userKey, clientSecret, incomingToken);
+    if (isDemoTokenOrRecord(incomingToken, existingSaved)) {
+      const demo = buildDemoDataset();
+      const demoToken = incomingToken.startsWith(DEMO_SESSION_PREFIX)
+        ? incomingToken
+        : `${DEMO_SESSION_PREFIX}_${userKey || 'demo'}`;
+      const baseRec = existingSaved || {};
+      const demoSessionObj = {
+        telegramId: 'demo_123456789',
+        isDemo: true,
+        isAdmin: false,
+        phoneNumber: DEMO_PHONE_DISPLAY,
+        firstName: 'Demo Hisob',
+        username: 'acc_asis_demo',
+        twoFactorVerified: true,
+        connectedChannelsCount: demo.chats.length,
+        scannedMessagesCount: 240,
+      };
+      const incomingTs = Number(body?.prefsUpdatedAt || 0);
+      const savedTs = Number(baseRec.prefsUpdatedAt || 0);
+      const useIncoming = incomingTs > savedTs;
+      const finalFolders =
+        useIncoming && Array.isArray(body?.selectedFolderIds) && body.selectedFolderIds.length > 0
+          ? body.selectedFolderIds
+          : Array.isArray(baseRec.selectedFolderIds) && baseRec.selectedFolderIds.length > 0
+          ? baseRec.selectedFolderIds
+          : ['all'];
+      const finalModules =
+        (useIncoming && sanitizeEnabledModules(body?.enabledModules)) ||
+        sanitizeEnabledModules(baseRec.enabledModules) || {
+          events: true,
+          conferences: true,
+          volunteering: true,
+          scholarships: true,
+          competitions: true,
+        };
+      const finalUiPrefs = sanitizeUiPrefs(useIncoming ? body?.uiPrefs : baseRec.uiPrefs, baseRec.uiPrefs);
+      const finalTs = Math.max(incomingTs, savedTs);
+      const demoRec = {
+        ...baseRec,
+        authenticated: true,
+        isDemo: true,
+        userKey,
+        clientSecret: clientSecret || baseRec.clientSecret || `sec_demo_${Date.now()}`,
+        sessionString: demoToken,
+        session: demoSessionObj,
+        folders: demo.folders,
+        chats: demo.chats,
+        selectedFolderIds: finalFolders,
+        enabledModules: finalModules,
+        uiPrefs: finalUiPrefs,
+        prefsUpdatedAt: finalTs,
+        insights: demo.insights,
+      };
+      if (userKey) saveUserSession(userKey, demoRec);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(
+        JSON.stringify({
+          ok: true,
+          authenticated: true,
+          isDemo: true,
+          isAdmin: false,
+          userKey,
+          clientSecret: demoRec.clientSecret,
+          sessionString: demoToken,
+          session: demoSessionObj,
+          folders: demo.folders,
+          chats: demo.chats,
+          selectedFolderIds: finalFolders,
+          enabledModules: finalModules,
+          uiPrefs: finalUiPrefs,
+          prefsUpdatedAt: finalTs,
+          insights: demo.insights,
+          savedReminders: baseRec.savedReminders || [],
+        })
+      );
+    }
     if ((!existingSaved || !existingSaved.sessionString) && incomingToken.length > 20 && userKey) {
       saveUserSession(userKey, {
         authenticated: true,
@@ -2445,6 +2900,12 @@ async function handleRequest(req, res) {
     const userKey = String(body?.userKey || headerUserKey || '').trim();
     const sessionString = String(body?.sessionString || headerToken || '').trim();
     const telegramId = String(body?.telegramId || '').replace(/^tg_/, '').trim();
+    const dbCheck = loadAllUsersDb();
+    if (isDemoTokenOrRecord(sessionString, userKey ? dbCheck.users?.[userKey] : null)) {
+      clearUserSession(userKey, { sessionString, telegramId });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ ok: true, message: 'Demo hisobdan chiqildi.' }));
+    }
     const g = await getGramJs();
 
     const db = loadAllUsersDb();
@@ -2685,8 +3146,13 @@ async function handleRequest(req, res) {
 
   // Papkalar + alohida kanallar ro'yxati (faqat shu foydalanuvchi uchun)
   if (url.pathname === '/api/folders' && req.method === 'GET') {
-    const client = await getOrRestoreAuthenticatedClient(headerUserKey, headerSecret, headerToken);
     const saved = loadUserSession(headerUserKey, headerSecret, headerToken);
+    if (isDemoTokenOrRecord(headerToken, saved)) {
+      const demo = buildDemoDataset();
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ ok: true, isDemo: true, folders: demo.folders, chats: demo.chats }));
+    }
+    const client = await getOrRestoreAuthenticatedClient(headerUserKey, headerSecret, headerToken);
     if (!client) {
       if (saved && saved.folders) {
         res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -2730,6 +3196,38 @@ async function handleRequest(req, res) {
     };
     let aborted = false;
     req.on('close', () => (aborted = true));
+
+    const savedForDemo = loadUserSession(headerUserKey, headerSecret, headerToken);
+    if (isDemoTokenOrRecord(headerToken, savedForDemo)) {
+      const demo = buildDemoDataset();
+      send('folders', { folders: demo.folders, chats: demo.chats });
+      const filteredItems = demo.insights.filter((it) => {
+        if (!enabled[it.moduleId]) return false;
+        if (selected.includes('all')) return true;
+        const ch = demo.chats.find((c) => c.username === it.channelHandle);
+        if (!ch) return true;
+        if (selected.includes(ch.id)) return true;
+        return Array.isArray(ch.folders) && ch.folders.some((fid) => selected.includes(fid));
+      });
+      send('start', { total: demo.chats.length });
+      for (const it of filteredItems) {
+        if (aborted) break;
+        send('item', it);
+      }
+      send('progress', { done: demo.chats.length, total: demo.chats.length, read: 240, found: filteredItems.length, chat: 'Demo' });
+      if (savedForDemo && headerUserKey) {
+        saveUserSession(headerUserKey, {
+          ...savedForDemo,
+          folders: demo.folders,
+          chats: demo.chats,
+          selectedFolderIds: selected,
+          enabledModules: enabled,
+          insights: demo.insights,
+        });
+      }
+      send('done', { total: demo.chats.length, read: 240, found: filteredItems.length, elapsedMs: 120 });
+      return res.end();
+    }
 
     const client = await getOrRestoreAuthenticatedClient(headerUserKey, headerSecret, headerToken);
     if (!client) {
@@ -2887,6 +3385,19 @@ async function handleRequest(req, res) {
     const { phoneNumber, userKey: bodyUserKey } = body;
     const userKey = String(bodyUserKey || headerUserKey || 'anon').trim();
     const cleanPhone = String(phoneNumber || '').replace(/[^\d+]/g, '');
+    if (isDemoPhoneNumber(cleanPhone)) {
+      ensurePermanentDemoSeedInDb();
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(
+        JSON.stringify({
+          ok: true,
+          isDemo: true,
+          skipCodeStep: true,
+          status: '2fa_required',
+          message: `Demo hisob aniqlandi (${DEMO_PHONE_DISPLAY}). Endi 2FA parolini kiriting.`,
+        })
+      );
+    }
     const pendingKey = `${userKey}:${cleanPhone}`;
     const g = await getGramJs();
     if (!g) {
@@ -2944,6 +3455,17 @@ async function handleRequest(req, res) {
     const { phoneNumber, code, userKey: bodyUserKey } = await readJson();
     const userKey = String(bodyUserKey || headerUserKey || 'anon').trim();
     const cleanPhone = String(phoneNumber || '').replace(/[^\d+]/g, '');
+    if (isDemoPhoneNumber(cleanPhone)) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(
+        JSON.stringify({
+          ok: true,
+          isDemo: true,
+          status: '2fa_required',
+          message: 'Demo hisob tasdiqlandi! Endi 2FA parolini kiriting.',
+        })
+      );
+    }
     const pendingKey = `${userKey}:${cleanPhone}`;
     const entry = clientMap.get(pendingKey) || clientMap.get(cleanPhone);
     const g = await getGramJs();
@@ -2995,9 +3517,83 @@ async function handleRequest(req, res) {
   }
 
   if (url.pathname === '/api/auth/verify-2fa' && req.method === 'POST') {
-    const { phoneNumber, password, enabledModules, userKey: bodyUserKey } = await readJson();
+    const body = await readJson();
+    const { phoneNumber, password, enabledModules, userKey: bodyUserKey } = body;
     const userKey = String(bodyUserKey || headerUserKey || `user_${Date.now()}`).trim();
     const cleanPhone = String(phoneNumber || '').replace(/[^\d+]/g, '');
+
+    if (isDemoPhoneNumber(cleanPhone)) {
+      if (String(password || '').trim() !== DEMO_PASSWORD) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        return res.end(
+          JSON.stringify({
+            ok: false,
+            message: 'Demo 2FA paroli noto‘g‘ri. Demo parol: 123456789',
+          })
+        );
+      }
+      ensurePermanentDemoSeedInDb();
+      const demo = buildDemoDataset();
+      const clientSecret = `sec_demo_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+      const sessionString = `${DEMO_SESSION_PREFIX}_${userKey}`;
+      const sessionObj = {
+        telegramId: 'demo_123456789',
+        isDemo: true,
+        isAdmin: false,
+        phoneNumber: DEMO_PHONE_DISPLAY,
+        firstName: 'Demo Hisob',
+        username: 'acc_asis_demo',
+        twoFactorVerified: true,
+        connectedChannelsCount: demo.chats.length,
+        scannedMessagesCount: 240,
+      };
+      const defaultModules = {
+        events: true,
+        conferences: true,
+        volunteering: true,
+        scholarships: true,
+        competitions: true,
+      };
+      const uiPrefs = sanitizeUiPrefs(null);
+      const prefsTs = Date.now();
+      saveUserSession(userKey, {
+        authenticated: true,
+        isDemo: true,
+        userKey,
+        clientSecret,
+        sessionString,
+        session: sessionObj,
+        folders: demo.folders,
+        chats: demo.chats,
+        selectedFolderIds: ['all'],
+        enabledModules: defaultModules,
+        uiPrefs,
+        prefsUpdatedAt: prefsTs,
+        insights: demo.insights,
+      });
+      console.log(`✅ [Demo Kirish | ${userKey}] ${DEMO_PHONE_DISPLAY} (${demo.insights.length} ta namuna e'lon) ulandi.`);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(
+        JSON.stringify({
+          ok: true,
+          isDemo: true,
+          isAdmin: false,
+          userKey,
+          clientSecret,
+          sessionString,
+          session: sessionObj,
+          folders: demo.folders,
+          chats: demo.chats,
+          selectedFolderIds: ['all'],
+          enabledModules: defaultModules,
+          uiPrefs,
+          prefsUpdatedAt: prefsTs,
+          insights: demo.insights,
+          message: 'Demo hisob ochildi — barcha 5 yo‘nalishdagi namunalar tayyor!',
+        })
+      );
+    }
+
     const pendingKey = `${userKey}:${cleanPhone}`;
     const entry = clientMap.get(pendingKey) || clientMap.get(cleanPhone);
     const g = await getGramJs();
@@ -3812,9 +4408,11 @@ const PORT = Number(process.env.PORT || 4000);
 const server = http.createServer(handleRequest);
 
 server.listen(PORT, '0.0.0.0', () => {
+  ensurePermanentDemoSeedInDb();
   console.log(`\n==================================================================`);
   console.log(`  🖥  acc.asis — SERVER ISHGA TUSHDI (8x Parallel Turbo MTProto)`);
   console.log(`  • Manzil : http://localhost:${PORT}`);
+  console.log(`  • Demo   : ${DEMO_PHONE_DISPLAY} | 2FA: ${DEMO_PASSWORD}`);
   console.log(`==================================================================\n`);
   if (!process.env.DISABLE_BOT_POLLING) {
     pollTelegramBot();
