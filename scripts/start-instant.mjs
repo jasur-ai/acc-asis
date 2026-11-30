@@ -162,6 +162,9 @@ function upsertUserRegistry(db, patch = {}) {
       }
     }
     for (const [aliasKey, aliasRec] of aliasesToMerge) {
+      const prevPrefsTs = Number(prev.savedPrefs?.prefsUpdatedAt || 0);
+      const aliasPrefsTs = Number(aliasRec.savedPrefs?.prefsUpdatedAt || 0);
+      const mergedSavedPrefs = aliasPrefsTs > prevPrefsTs ? aliasRec.savedPrefs : prev.savedPrefs || aliasRec.savedPrefs || null;
       prev = {
         ...aliasRec,
         ...prev,
@@ -176,6 +179,7 @@ function upsertUserRegistry(db, patch = {}) {
         totalMessagesRead: (prev.totalMessagesRead || 0) + (aliasRec.totalMessagesRead || 0),
         totalInsightsFound: Math.max(prev.totalInsightsFound || 0, aliasRec.totalInsightsFound || 0),
         userKeys: Array.from(new Set([...(prev.userKeys || []), ...(aliasRec.userKeys || [])])),
+        savedPrefs: mergedSavedPrefs,
       };
       delete db.userRegistry[aliasKey];
     }
@@ -223,6 +227,7 @@ function upsertUserRegistry(db, patch = {}) {
     firstSeenAt: Math.min(prev.firstSeenAt || now, patch.firstSeenAt || now),
     lastSeenAt: Math.max(prev.lastSeenAt || 0, patch.lastSeenAt || now),
     isAdmin: Boolean(prev.isAdmin || tgId === ADMIN_TELEGRAM_ID),
+    savedPrefs: patch.savedPrefs || prev.savedPrefs || null,
   };
 
   return db.userRegistry[canonKey];
@@ -405,6 +410,160 @@ function saveUserSession(userKey, data) {
     lastSeenAt: Date.now(),
   });
   saveAllUsersDb(db);
+}
+
+const VALID_MODULE_KEYS = ['events', 'conferences', 'volunteering', 'scholarships', 'competitions'];
+const VALID_ACTIVE_TABS = new Set(['all', ...VALID_MODULE_KEYS]);
+const VALID_HORIZONS = new Set(['all', '1d', '2-3d', '1w', '1m', '3-4m', 'custom']);
+
+function sanitizeUiPrefs(raw, fallback = null) {
+  const base = fallback && typeof fallback === 'object' ? fallback : {};
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const activeTab = VALID_ACTIVE_TABS.has(src.activeTab)
+    ? src.activeTab
+    : VALID_ACTIVE_TABS.has(base.activeTab)
+    ? base.activeTab
+    : 'all';
+  const horizon = VALID_HORIZONS.has(src.horizon)
+    ? src.horizon
+    : VALID_HORIZONS.has(base.horizon)
+    ? base.horizon
+    : 'all';
+  const rawDays = Number(src.customDays ?? base.customDays ?? 90);
+  const customDays = Number.isFinite(rawDays) ? Math.min(365, Math.max(1, Math.round(rawDays))) : 90;
+  const pickStr = (k, def = 'Barchasi') =>
+    typeof src[k] === 'string' && src[k].trim()
+      ? src[k].trim()
+      : typeof base[k] === 'string' && base[k].trim()
+      ? base[k].trim()
+      : def;
+  return {
+    activeTab,
+    horizon,
+    customDays,
+    eventCat: pickStr('eventCat'),
+    confFee: pickStr('confFee'),
+    confScope: pickStr('confScope'),
+    confFormat: pickStr('confFormat'),
+    schType: pickStr('schType'),
+    compStage: pickStr('compStage'),
+  };
+}
+
+function sanitizeEnabledModules(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const out = {};
+  for (const k of VALID_MODULE_KEYS) {
+    out[k] = raw[k] === undefined ? true : Boolean(raw[k]);
+  }
+  if (!Object.values(out).some(Boolean)) return null;
+  return out;
+}
+
+function pickNewestSavedPrefs(candidates) {
+  let best = null;
+  let bestTs = -1;
+  for (const c of candidates) {
+    if (!c || typeof c !== 'object') continue;
+    const hasFolders = Array.isArray(c.selectedFolderIds) && c.selectedFolderIds.length > 0;
+    const mods = sanitizeEnabledModules(c.enabledModules);
+    const hasUi = c.uiPrefs && typeof c.uiPrefs === 'object';
+    if (!hasFolders && !mods && !hasUi) continue;
+    const ts = Number(c.prefsUpdatedAt || 0);
+    if (!best || ts > bestTs) {
+      bestTs = ts;
+      best = {
+        selectedFolderIds: hasFolders ? c.selectedFolderIds.map(String).filter(Boolean) : ['all'],
+        enabledModules: mods || { events: true, conferences: true, volunteering: true, scholarships: true, competitions: true },
+        uiPrefs: sanitizeUiPrefs(c.uiPrefs),
+        prefsUpdatedAt: ts,
+      };
+    }
+  }
+  return best;
+}
+
+function persistUserPreferences(db, { userKey = '', telegramId = '', selectedFolderIds, enabledModules, uiPrefs, prefsUpdatedAt } = {}) {
+  if (!db) return null;
+  if (!db.users) db.users = {};
+  if (!db.userRegistry) db.userRegistry = {};
+
+  const now = Date.now();
+  const ts = Number(prefsUpdatedAt || now);
+  const directRec = userKey ? db.users[userKey] : null;
+  const tgId = String(telegramId || directRec?.session?.telegramId || (String(userKey).startsWith('tg_') ? String(userKey).slice(3) : ''))
+    .replace(/^tg_/, '')
+    .trim();
+
+  const matchingKeys = new Set();
+  if (userKey && db.users[userKey]) matchingKeys.add(userKey);
+  if (tgId && db.users[`tg_${tgId}`]) matchingKeys.add(`tg_${tgId}`);
+  if (tgId) {
+    for (const [uk, rec] of Object.entries(db.users)) {
+      if (rec && String(rec.session?.telegramId || '') === tgId) {
+        matchingKeys.add(uk);
+      }
+    }
+  }
+
+  const nextFolders =
+    Array.isArray(selectedFolderIds) && selectedFolderIds.length > 0
+      ? selectedFolderIds.map((x) => String(x)).filter(Boolean)
+      : null;
+  const nextModules = sanitizeEnabledModules(enabledModules);
+
+  let latestSnapshot = null;
+  for (const uk of matchingKeys) {
+    const rec = db.users[uk];
+    if (!rec) continue;
+    const recTs = Number(rec.prefsUpdatedAt || 0);
+    if (ts >= recTs) {
+      if (nextFolders) rec.selectedFolderIds = nextFolders;
+      if (nextModules) rec.enabledModules = nextModules;
+      if (uiPrefs && typeof uiPrefs === 'object') {
+        rec.uiPrefs = sanitizeUiPrefs(uiPrefs, rec.uiPrefs);
+      } else if (!rec.uiPrefs) {
+        rec.uiPrefs = sanitizeUiPrefs(null);
+      }
+      rec.prefsUpdatedAt = ts;
+      rec.updatedAt = now;
+    }
+    latestSnapshot = {
+      selectedFolderIds: Array.isArray(rec.selectedFolderIds) && rec.selectedFolderIds.length > 0 ? rec.selectedFolderIds : ['all'],
+      enabledModules: sanitizeEnabledModules(rec.enabledModules) || { events: true, conferences: true, volunteering: true, scholarships: true, competitions: true },
+      uiPrefs: sanitizeUiPrefs(rec.uiPrefs),
+      prefsUpdatedAt: Number(rec.prefsUpdatedAt || ts),
+    };
+  }
+
+  const canonKey = resolveCanonicalRegistryKey(db, {
+    telegramId: tgId,
+    phoneNumber: directRec?.session?.phoneNumber || '',
+    userKey,
+  });
+  if (canonKey && db.userRegistry[canonKey]) {
+    const regPrev = db.userRegistry[canonKey].savedPrefs;
+    const regTs = Number(regPrev?.prefsUpdatedAt || 0);
+    if (ts >= regTs) {
+      db.userRegistry[canonKey].savedPrefs = {
+        selectedFolderIds: nextFolders || regPrev?.selectedFolderIds || latestSnapshot?.selectedFolderIds || ['all'],
+        enabledModules: nextModules || sanitizeEnabledModules(regPrev?.enabledModules) || latestSnapshot?.enabledModules || { events: true, conferences: true, volunteering: true, scholarships: true, competitions: true },
+        uiPrefs: sanitizeUiPrefs(uiPrefs, regPrev?.uiPrefs || latestSnapshot?.uiPrefs),
+        prefsUpdatedAt: ts,
+      };
+    }
+    if (!latestSnapshot) latestSnapshot = db.userRegistry[canonKey].savedPrefs;
+  }
+
+  if (!latestSnapshot) {
+    latestSnapshot = {
+      selectedFolderIds: nextFolders || ['all'],
+      enabledModules: nextModules || { events: true, conferences: true, volunteering: true, scholarships: true, competitions: true },
+      uiPrefs: sanitizeUiPrefs(uiPrefs),
+      prefsUpdatedAt: ts,
+    };
+  }
+  return latestSnapshot;
 }
 
 const revokedTokensSet = new Set([
@@ -1609,17 +1768,61 @@ async function handleRequest(req, res) {
         folders: body.folders || [],
         chats: body.chats || [],
         selectedFolderIds: body.selectedFolderIds || ['all'],
-        enabledModules: body.enabledModules,
+        enabledModules: sanitizeEnabledModules(body.enabledModules) || { events: true, conferences: true, volunteering: true, scholarships: true, competitions: true },
+        uiPrefs: sanitizeUiPrefs(body.uiPrefs),
+        prefsUpdatedAt: Number(body.prefsUpdatedAt || 0),
         insights: body.insights || [],
       });
     }
 
     const client = await getOrRestoreAuthenticatedClient(userKey, clientSecret, incomingToken, incomingMeta);
-    const saved = loadUserSession(userKey, clientSecret, incomingToken);
+    let saved = loadUserSession(userKey, clientSecret, incomingToken);
 
     if (!saved || !saved.sessionString) {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({ ok: true, authenticated: false, reason: 'no_saved_session_for_user' }));
+    }
+
+    // Mijozdagi va serverdagi/registrydagi preference'larni prefsUpdatedAt bo'yicha solishtirib eng yangisini saqlaymiz
+    const prefsDb = loadAllUsersDb();
+    const regKey = resolveCanonicalRegistryKey(prefsDb, {
+      telegramId: saved.session?.telegramId || '',
+      phoneNumber: saved.session?.phoneNumber || '',
+      userKey,
+    });
+    const regPrefs = regKey && prefsDb.userRegistry?.[regKey]?.savedPrefs ? prefsDb.userRegistry[regKey].savedPrefs : null;
+    const incomingTs = Number(body?.prefsUpdatedAt || 0);
+    const savedTs = Number(saved.prefsUpdatedAt || 0);
+    const regTs = Number(regPrefs?.prefsUpdatedAt || 0);
+    const hasIncomingPrefs =
+      Array.isArray(body?.selectedFolderIds) ||
+      Boolean(sanitizeEnabledModules(body?.enabledModules)) ||
+      Boolean(body?.uiPrefs && typeof body.uiPrefs === 'object');
+
+    if (hasIncomingPrefs && incomingTs > Math.max(savedTs, regTs)) {
+      const mergedPrefs = persistUserPreferences(prefsDb, {
+        userKey,
+        telegramId: saved.session?.telegramId || '',
+        selectedFolderIds: body.selectedFolderIds,
+        enabledModules: body.enabledModules,
+        uiPrefs: body.uiPrefs,
+        prefsUpdatedAt: incomingTs,
+      });
+      saveAllUsersDb(prefsDb);
+      if (mergedPrefs) {
+        saved = { ...saved, ...mergedPrefs };
+      }
+    } else if (regTs > savedTs && regPrefs) {
+      const mergedPrefs = persistUserPreferences(prefsDb, {
+        userKey,
+        telegramId: saved.session?.telegramId || '',
+        ...regPrefs,
+        prefsUpdatedAt: regTs,
+      });
+      saveAllUsersDb(prefsDb);
+      if (mergedPrefs) {
+        saved = { ...saved, ...mergedPrefs };
+      }
     }
 
     let folders = saved.folders || [];
@@ -1655,7 +1858,9 @@ async function handleRequest(req, res) {
         folders,
         chats,
         selectedFolderIds: saved.selectedFolderIds || ['all'],
-        enabledModules: saved.enabledModules,
+        enabledModules: sanitizeEnabledModules(saved.enabledModules) || { events: true, conferences: true, volunteering: true, scholarships: true, competitions: true },
+        uiPrefs: sanitizeUiPrefs(saved.uiPrefs),
+        prefsUpdatedAt: Number(saved.prefsUpdatedAt || 0),
         insights: saved.insights || [],
         savedReminders: saved.savedReminders || [],
       })
@@ -2042,6 +2247,30 @@ async function handleRequest(req, res) {
     return res.end(JSON.stringify({ ok: true, count: savedReminders.length }));
   }
 
+  // FOYDALANUVCHI SOZLAMALARI (Papka, Bo'lim, Tab, Vaqt va Subfiltrlar) — har kirishda saqlanib qolishi uchun!
+  if (url.pathname === '/api/preferences' && req.method === 'POST') {
+    const body = await readJson();
+    const userKey = String(body?.userKey || headerUserKey || '').trim();
+    const saved = loadUserSession(userKey, headerSecret, headerToken);
+    const tgId = String(body?.telegramId || saved?.session?.telegramId || '')
+      .replace(/^tg_/, '')
+      .trim();
+
+    const db = loadAllUsersDb();
+    const savedPrefs = persistUserPreferences(db, {
+      userKey,
+      telegramId: tgId,
+      selectedFolderIds: body?.selectedFolderIds,
+      enabledModules: body?.enabledModules,
+      uiPrefs: body?.uiPrefs,
+      prefsUpdatedAt: body?.prefsUpdatedAt || Date.now(),
+    });
+    saveAllUsersDb(db);
+
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({ ok: true, ...savedPrefs }));
+  }
+
   if (url.pathname === '/api/reminders/notify' && req.method === 'POST') {
     const body = await readJson();
     const userKey = String(body?.userKey || headerUserKey || '').trim();
@@ -2274,12 +2503,15 @@ async function handleRequest(req, res) {
       recordScanTelemetry(headerUserKey, read, all.length, elapsedMs);
       const saved = loadUserSession(headerUserKey, headerSecret, headerToken);
       if (saved) {
+        const nextPrefsTs = Math.max(Number(saved.prefsUpdatedAt || 0), Date.now());
         saveUserSession(headerUserKey, {
           ...saved,
           folders: fd.dialogs.length > 0 ? publicFolders(fd) : (saved.folders || publicFolders(fd)),
           chats: fd.chats.length > 0 ? fd.chats : (saved.chats || []),
           selectedFolderIds: selected,
           enabledModules: enabled,
+          uiPrefs: sanitizeUiPrefs(saved.uiPrefs),
+          prefsUpdatedAt: nextPrefsTs,
           insights: all.length > 0 ? all : (saved.insights || []),
           lastScanElapsedMs: elapsedMs,
           session: {
@@ -2288,6 +2520,16 @@ async function handleRequest(req, res) {
             scannedMessagesCount: read || saved.session?.scannedMessagesCount || 0,
           },
         });
+        const prefsDb = loadAllUsersDb();
+        persistUserPreferences(prefsDb, {
+          userKey: headerUserKey,
+          telegramId: saved.session?.telegramId || '',
+          selectedFolderIds: selected,
+          enabledModules: enabled,
+          uiPrefs: saved.uiPrefs,
+          prefsUpdatedAt: nextPrefsTs,
+        });
+        saveAllUsersDb(prefsDb);
       }
       console.log(`✅ [Turbo Skan | ${headerUserKey}] ${targets.length} chat, ${read} xabar -> ${all.length} ta e'lon (${elapsedMs}ms)`);
       send('done', { total: targets.length, read, found: all.length, elapsedMs });
@@ -2463,6 +2705,35 @@ async function handleRequest(req, res) {
         scannedMessagesCount: 0,
       };
 
+      // Agar foydalanuvchi avval papka/bo'lim/filtr sozlamalarini saqlagan bo'lsa, qayta kirganda ham tiklaymiz!
+      const prefsDb = loadAllUsersDb();
+      const canonKey = resolveCanonicalRegistryKey(prefsDb, {
+        telegramId: tgId,
+        phoneNumber: cleanPhone,
+        userKey,
+      });
+      const restoredPrefs = pickNewestSavedPrefs([
+        tgId ? prefsDb.users?.[`tg_${tgId}`] : null,
+        prefsDb.users?.[userKey],
+        canonKey ? prefsDb.userRegistry?.[canonKey]?.savedPrefs : null,
+        {
+          selectedFolderIds: body?.selectedFolderIds,
+          enabledModules,
+          uiPrefs: body?.uiPrefs,
+          prefsUpdatedAt: body?.prefsUpdatedAt || 0,
+        },
+      ]);
+      const finalFolders = restoredPrefs?.selectedFolderIds || ['all'];
+      const finalModules = restoredPrefs?.enabledModules || sanitizeEnabledModules(enabledModules) || {
+        events: true,
+        conferences: true,
+        volunteering: true,
+        scholarships: true,
+        competitions: true,
+      };
+      const finalUiPrefs = restoredPrefs?.uiPrefs || sanitizeUiPrefs(body?.uiPrefs);
+      const finalPrefsTs = Number(restoredPrefs?.prefsUpdatedAt || body?.prefsUpdatedAt || 0);
+
       // Save strictly under THIS user's userKey AND their Telegram ID key (tg_<id>) so both Browser & Real Telegram Mini App share the session!
       const recordToSave = {
         authenticated: true,
@@ -2472,8 +2743,10 @@ async function handleRequest(req, res) {
         session: sessionObj,
         folders: foldersList,
         chats: chatsList,
-        selectedFolderIds: ['all'],
-        enabledModules,
+        selectedFolderIds: finalFolders,
+        enabledModules: finalModules,
+        uiPrefs: finalUiPrefs,
+        prefsUpdatedAt: finalPrefsTs,
         insights: [],
       };
       saveUserSession(userKey, recordToSave);
@@ -2481,6 +2754,18 @@ async function handleRequest(req, res) {
         const tgUserKey = `tg_${tgId}`;
         userClientsMap.set(tgUserKey, { client: entry.client, sessionString });
         saveUserSession(tgUserKey, { ...recordToSave, userKey: tgUserKey });
+      }
+      if (finalPrefsTs > 0) {
+        const pDb = loadAllUsersDb();
+        persistUserPreferences(pDb, {
+          userKey,
+          telegramId: tgId,
+          selectedFolderIds: finalFolders,
+          enabledModules: finalModules,
+          uiPrefs: finalUiPrefs,
+          prefsUpdatedAt: finalPrefsTs,
+        });
+        saveAllUsersDb(pDb);
       }
 
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -2494,7 +2779,10 @@ async function handleRequest(req, res) {
           session: sessionObj,
           folders: foldersList,
           chats: chatsList,
-          selectedFolderIds: ['all'],
+          selectedFolderIds: finalFolders,
+          enabledModules: finalModules,
+          uiPrefs: finalUiPrefs,
+          prefsUpdatedAt: finalPrefsTs,
           insights: [],
           message: '2FA tasdiqlandi va chatlaringiz o‘qib chiqildi!',
         })
