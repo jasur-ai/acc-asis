@@ -55,7 +55,16 @@ if (fs.existsSync(newWelcomeImg)) {
 // Multi-User Isolated Session Store + Permanent All-Time User Registry + Admin Telemetry (Admin ID: 8004724563)
 function loadAllUsersDb() {
   if (!fs.existsSync(USERS_DB_FILE)) {
-    return { users: {}, botVisitors: {}, userRegistry: {}, dailyActivity: {}, allTimeTotals: { scans: 0, messagesRead: 0, insightsFound: 0 } };
+    return {
+      users: {},
+      botVisitors: {},
+      userRegistry: {},
+      dailyActivity: {},
+      allTimeTotals: { scans: 0, messagesRead: 0, insightsFound: 0 },
+      contactThreads: {},
+      contactTelegramMap: {},
+      botContactPending: {},
+    };
   }
   try {
     const parsed = JSON.parse(fs.readFileSync(USERS_DB_FILE, 'utf8'));
@@ -72,9 +81,21 @@ function loadAllUsersDb() {
               insightsFound: Number(parsed.allTimeTotals.insightsFound || 0),
             }
           : { scans: 0, messagesRead: 0, insightsFound: 0 },
+      contactThreads: parsed && typeof parsed.contactThreads === 'object' ? parsed.contactThreads : {},
+      contactTelegramMap: parsed && typeof parsed.contactTelegramMap === 'object' ? parsed.contactTelegramMap : {},
+      botContactPending: parsed && typeof parsed.botContactPending === 'object' ? parsed.botContactPending : {},
     };
   } catch {
-    return { users: {}, botVisitors: {}, userRegistry: {}, dailyActivity: {}, allTimeTotals: { scans: 0, messagesRead: 0, insightsFound: 0 } };
+    return {
+      users: {},
+      botVisitors: {},
+      userRegistry: {},
+      dailyActivity: {},
+      allTimeTotals: { scans: 0, messagesRead: 0, insightsFound: 0 },
+      contactThreads: {},
+      contactTelegramMap: {},
+      botContactPending: {},
+    };
   }
 }
 
@@ -799,6 +820,150 @@ async function sendFullWelcomeWithPhoto(tgBase, chatId, safeName, replyMarkup) {
   }
 }
 
+function escapeTgHtml(str) {
+  return String(str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+async function saveAndForwardContactMessage(
+  tgBase,
+  { userKey = '', telegramId = '', firstName = '', username = '', phoneNumber = '', text = '', source = 'Mini App' } = {}
+) {
+  const cleanText = String(text || '').trim().slice(0, 1500);
+  if (!cleanText) return null;
+
+  const tgId = String(telegramId || (String(userKey).startsWith('tg_') ? String(userKey).slice(3) : ''))
+    .replace(/^tg_/, '')
+    .trim();
+  const threadId = /^\d+$/.test(tgId) ? `tg_${tgId}` : String(userKey || `anon_${Date.now()}`).trim();
+  const now = Date.now();
+  const msgObj = {
+    id: `m_${now}_${Math.random().toString(36).slice(2, 7)}`,
+    from: 'user',
+    text: cleanText,
+    source,
+    ts: now,
+  };
+
+  const db = loadAllUsersDb();
+  const prev = db.contactThreads[threadId] || {};
+  const regPhone = tgId && db.userRegistry?.[tgId]?.phoneNumber ? db.userRegistry[tgId].phoneNumber : '';
+  const sessPhone = db.users?.[threadId]?.session?.phoneNumber || db.users?.[userKey]?.session?.phoneNumber || '';
+  const resolvedPhone = String(phoneNumber || prev.phoneNumber || sessPhone || regPhone || '').trim();
+  const resolvedName = String(firstName || prev.firstName || db.users?.[userKey]?.session?.firstName || 'Foydalanuvchi').trim();
+  const resolvedUsername = String(username || prev.username || db.users?.[userKey]?.session?.username || '').replace(/^@/, '').trim();
+
+  const updatedMessages = [...(Array.isArray(prev.messages) ? prev.messages : []), msgObj].slice(-80);
+  db.contactThreads[threadId] = {
+    threadId,
+    userKey: userKey || prev.userKey || threadId,
+    userTelegramId: tgId || prev.userTelegramId || '',
+    firstName: resolvedName,
+    username: resolvedUsername,
+    phoneNumber: resolvedPhone,
+    unreadForAdmin: Number(prev.unreadForAdmin || 0) + 1,
+    updatedAt: now,
+    messages: updatedMessages,
+  };
+  saveAllUsersDb(db);
+
+  const metaParts = [];
+  if (resolvedUsername) metaParts.push(`@${escapeTgHtml(resolvedUsername)}`);
+  if (tgId) metaParts.push(`ID: <code>${escapeTgHtml(tgId)}</code>`);
+  if (resolvedPhone) metaParts.push(escapeTgHtml(resolvedPhone));
+
+  const adminMsg = [
+    `<b>Yangi murojaat (${escapeTgHtml(source)})</b>`,
+    `<b>${escapeTgHtml(resolvedName)}</b>${metaParts.length ? ` • ${metaParts.join(' • ')}` : ''} • #${escapeTgHtml(threadId)}`,
+    ``,
+    escapeTgHtml(cleanText),
+    ``,
+    `<i>Javob berish uchun shu xabarga Reply qiling.</i>`,
+  ].join('\n');
+
+  const tgRes = await tgApiCall(tgBase, 'sendMessage', {
+    chat_id: ADMIN_TELEGRAM_ID,
+    text: adminMsg,
+    parse_mode: 'HTML',
+    disable_web_page_preview: true,
+  });
+
+  if (tgRes?.ok && tgRes.result?.message_id) {
+    const db2 = loadAllUsersDb();
+    db2.contactTelegramMap[String(tgRes.result.message_id)] = {
+      threadId,
+      userTelegramId: tgId,
+      userKey: userKey || threadId,
+    };
+    const mapKeys = Object.keys(db2.contactTelegramMap);
+    if (mapKeys.length > 500) {
+      for (const oldK of mapKeys.slice(0, mapKeys.length - 500)) {
+        delete db2.contactTelegramMap[oldK];
+      }
+    }
+    saveAllUsersDb(db2);
+  }
+
+  return {
+    threadId,
+    message: msgObj,
+    thread: db.contactThreads[threadId],
+    deliveredToTelegram: Boolean(tgRes?.ok),
+  };
+}
+
+async function deliverAdminContactReply(tgBase, { threadId = '', text = '' } = {}) {
+  const cleanReply = String(text || '').trim().slice(0, 1500);
+  const tid = String(threadId || '').trim();
+  if (!cleanReply || !tid) return { ok: false, message: 'Xabar yoki suhbat topilmadi.' };
+
+  const now = Date.now();
+  const db = loadAllUsersDb();
+  const fallbackTgId = tid.startsWith('tg_') && /^\d+$/.test(tid.slice(3)) ? tid.slice(3) : '';
+  const prev = db.contactThreads[tid] || {
+    threadId: tid,
+    userKey: tid,
+    userTelegramId: fallbackTgId,
+    firstName: 'Foydalanuvchi',
+    username: '',
+    phoneNumber: '',
+    messages: [],
+  };
+
+  const replyObj = {
+    id: `r_${now}_${Math.random().toString(36).slice(2, 7)}`,
+    from: 'admin',
+    text: cleanReply,
+    ts: now,
+  };
+
+  db.contactThreads[tid] = {
+    ...prev,
+    unreadForAdmin: 0,
+    updatedAt: now,
+    messages: [...(Array.isArray(prev.messages) ? prev.messages : []), replyObj].slice(-80),
+  };
+  saveAllUsersDb(db);
+
+  let sentToTelegram = false;
+  const targetTgId = String(db.contactThreads[tid].userTelegramId || fallbackTgId || '').trim();
+  if (/^\d+$/.test(targetTgId)) {
+    const tgRes = await tgApiCall(tgBase, 'sendMessage', {
+      chat_id: targetTgId,
+      text: `<b>Muallif javobi:</b>\n\n${escapeTgHtml(cleanReply)}`,
+      parse_mode: 'HTML',
+      disable_web_page_preview: true,
+    });
+    sentToTelegram = Boolean(tgRes?.ok);
+  }
+
+  return {
+    ok: true,
+    thread: db.contactThreads[tid],
+    message: replyObj,
+    sentToTelegram,
+  };
+}
+
 async function handleBotUpdate(tgBase, upd) {
   const fullReplyMarkup = {
     inline_keyboard: [
@@ -836,8 +1001,32 @@ async function handleBotUpdate(tgBase, upd) {
     const cmd = text.split(/\s+/)[0].split('@')[0].toLowerCase();
     const arg = (text.split(/\s+/)[1] || '').toLowerCase();
     const chatId = msg.chat.id;
+    const fromId = String(msg.from?.id || '');
     const rawName = msg.from?.first_name || 'Foydalanuvchi';
+    const fullSenderName = [msg.from?.first_name, msg.from?.last_name].filter(Boolean).join(' ') || rawName;
     const safeName = String(rawName).replace(/[<>&]/g, '');
+
+    // Admin Telegram ichidan murojaat xabariga Reply qilsa — to'g'ridan-to'g'ri foydalanuvchiga yuboriladi!
+    if (fromId === ADMIN_TELEGRAM_ID && msg.reply_to_message && !text.startsWith('/')) {
+      const db = loadAllUsersDb();
+      const replyId = String(msg.reply_to_message.message_id || '');
+      let targetThreadId = db.contactTelegramMap?.[replyId]?.threadId || '';
+      if (!targetThreadId) {
+        const replyBody = String(msg.reply_to_message.text || msg.reply_to_message.caption || '');
+        const hashMatch = replyBody.match(/#([a-zA-Z0-9_-]+)/);
+        const idMatch = replyBody.match(/ID:\s*(\d+)/);
+        if (hashMatch) targetThreadId = hashMatch[1];
+        else if (idMatch) targetThreadId = `tg_${idMatch[1]}`;
+      }
+      if (targetThreadId) {
+        const resReply = await deliverAdminContactReply(tgBase, { threadId: targetThreadId, text });
+        await tgApiCall(tgBase, 'sendMessage', {
+          chat_id: chatId,
+          text: resReply.sentToTelegram ? 'Javob yuborildi.' : 'Javob ilovadagi chatga saqlandi.',
+        });
+        return;
+      }
+    }
 
     if (cmd === '/start') {
       const visitor = recordBotVisitor(msg.from);
@@ -974,6 +1163,42 @@ async function handleBotUpdate(tgBase, upd) {
       return;
     }
 
+    if (cmd === '/contact' || cmd === '/aloqa' || cmd === '/boglanish') {
+      const inlineMsg = text.replace(/^\/\S+(?:\s+|$)/, '').trim();
+      const db = loadAllUsersDb();
+      const regPhone = fromId && db.userRegistry?.[fromId]?.phoneNumber ? db.userRegistry[fromId].phoneNumber : '';
+      if (inlineMsg) {
+        if (db.botContactPending?.[String(chatId)]) {
+          delete db.botContactPending[String(chatId)];
+          saveAllUsersDb(db);
+        }
+        await saveAndForwardContactMessage(tgBase, {
+          userKey: fromId ? `tg_${fromId}` : `bot_${chatId}`,
+          telegramId: fromId || String(chatId),
+          firstName: fullSenderName,
+          username: msg.from?.username || '',
+          phoneNumber: regPhone,
+          text: inlineMsg,
+          source: 'Bot',
+        });
+        await tgApiCall(tgBase, 'sendMessage', {
+          chat_id: chatId,
+          text: 'Xabaringiz yuborildi. Javob shu yerga keladi.',
+        });
+        return;
+      }
+      db.botContactPending[String(chatId)] = Date.now();
+      saveAllUsersDb(db);
+      await tgApiCall(tgBase, 'sendMessage', {
+        chat_id: chatId,
+        text: 'Taklif, kamchilik yoki savolingizni yozib yuboring — xabar muallifga yetkaziladi.',
+        reply_markup: {
+          inline_keyboard: [[{ text: 'Bekor qilish', callback_data: 'cancel_contact' }]],
+        },
+      });
+      return;
+    }
+
     if (cmd === '/help') {
       await tgApiCall(tgBase, 'sendMessage', {
         chat_id: chatId,
@@ -982,6 +1207,7 @@ async function handleBotUpdate(tgBase, upd) {
           `• /start — Agentni ishga tushirish`,
           `• /app — Mini Appni darhol ochish`,
           `• /calendar — Kalendar va saqlangan eslatmalar`,
+          `• /contact — Muallif bilan bog‘lanish`,
           `• /modules — 5 ta yo‘nalish haqida`,
           `• /security — 2FA xavfsizlik qoidasi`,
           `• /help — Yordam oynasi`,
@@ -990,6 +1216,31 @@ async function handleBotUpdate(tgBase, upd) {
         reply_markup: shortReplyMarkup,
       });
       return;
+    }
+
+    // /contact bosilgandan keyingi oddiy xabarni muallifga uzatish
+    if (!text.startsWith('/')) {
+      const db = loadAllUsersDb();
+      const pendingTs = Number(db.botContactPending?.[String(chatId)] || 0);
+      if (pendingTs > 0 && Date.now() - pendingTs < 30 * 60 * 1000) {
+        delete db.botContactPending[String(chatId)];
+        saveAllUsersDb(db);
+        const regPhone = fromId && db.userRegistry?.[fromId]?.phoneNumber ? db.userRegistry[fromId].phoneNumber : '';
+        await saveAndForwardContactMessage(tgBase, {
+          userKey: fromId ? `tg_${fromId}` : `bot_${chatId}`,
+          telegramId: fromId || String(chatId),
+          firstName: fullSenderName,
+          username: msg.from?.username || '',
+          phoneNumber: regPhone,
+          text,
+          source: 'Bot',
+        });
+        await tgApiCall(tgBase, 'sendMessage', {
+          chat_id: chatId,
+          text: 'Xabaringiz yuborildi. Javob shu yerga keladi.',
+        });
+        return;
+      }
     }
   }
 
@@ -1001,7 +1252,17 @@ async function handleBotUpdate(tgBase, upd) {
 
     await tgApiCall(tgBase, 'answerCallbackQuery', { callback_query_id: cq.id }, 5000);
 
-    if (chatId && cq.data === 'show_full_intro') {
+    if (chatId && cq.data === 'cancel_contact') {
+      const db = loadAllUsersDb();
+      if (db.botContactPending?.[String(chatId)]) {
+        delete db.botContactPending[String(chatId)];
+        saveAllUsersDb(db);
+      }
+      await tgApiCall(tgBase, 'sendMessage', {
+        chat_id: chatId,
+        text: 'Bekor qilindi.',
+      });
+    } else if (chatId && cq.data === 'show_full_intro') {
       await sendFullWelcomeWithPhoto(tgBase, chatId, safeName, fullReplyMarkup);
     } else if (chatId && cq.data === 'show_modules') {
       await tgApiCall(tgBase, 'sendMessage', {
@@ -1071,6 +1332,7 @@ async function pollTelegramBot() {
           { command: 'start', description: 'Agentni ishga tushirish' },
           { command: 'app', description: 'acc.asis Mini Appni ochish' },
           { command: 'calendar', description: 'Kalendar va eslatmalar savati' },
+          { command: 'contact', description: 'Muallif bilan bog‘lanish' },
           { command: 'modules', description: '5 ta yo‘nalish haqida' },
           { command: 'security', description: '2FA xavfsizlik qoidasi' },
           { command: 'help', description: 'Yordam va barcha buyruqlar' },
@@ -2271,6 +2533,87 @@ async function handleRequest(req, res) {
     return res.end(JSON.stringify({ ok: true, ...savedPrefs }));
   }
 
+  // ALOQA (CONTACT CHAT): Foydalanuvchi <-> Muallif (Admin ID: 8004724563)
+  if (url.pathname === '/api/contact/messages' && req.method === 'GET') {
+    const callerRecord = loadUserSession(headerUserKey, headerSecret, headerToken);
+    const isCallerAdmin = checkIsAdminRecord(headerUserKey, callerRecord);
+    const db = loadAllUsersDb();
+
+    if (isCallerAdmin) {
+      const threads = Object.values(db.contactThreads || {})
+        .filter((t) => t && Array.isArray(t.messages) && t.messages.length > 0)
+        .sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0));
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ ok: true, isAdmin: true, threads }));
+    }
+
+    const tgId = String(callerRecord?.session?.telegramId || (headerUserKey.startsWith('tg_') ? headerUserKey.slice(3) : ''))
+      .replace(/^tg_/, '')
+      .trim();
+    const threadId = /^\d+$/.test(tgId) ? `tg_${tgId}` : headerUserKey;
+    const thread = db.contactThreads?.[threadId] || null;
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(
+      JSON.stringify({
+        ok: true,
+        isAdmin: false,
+        threadId,
+        messages: Array.isArray(thread?.messages) ? thread.messages : [],
+      })
+    );
+  }
+
+  if (url.pathname === '/api/contact/send' && req.method === 'POST') {
+    const body = await readJson();
+    const userKey = String(body?.userKey || headerUserKey || '').trim();
+    const saved = loadUserSession(userKey, headerSecret, headerToken);
+    const text = String(body?.text || '').trim();
+    if (!text) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ ok: false, message: 'Xabar matnini kiriting.' }));
+    }
+    const tgBase = `https://api.telegram.org/bot${BOT_TOKEN}`;
+    const result = await saveAndForwardContactMessage(tgBase, {
+      userKey,
+      telegramId: body?.telegramId || saved?.session?.telegramId || '',
+      firstName: body?.firstName || saved?.session?.firstName || 'Foydalanuvchi',
+      username: body?.username || saved?.session?.username || '',
+      phoneNumber: body?.phoneNumber || saved?.session?.phoneNumber || '',
+      text,
+      source: 'Mini App',
+    });
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(
+      JSON.stringify({
+        ok: true,
+        threadId: result?.threadId || '',
+        message: result?.message || null,
+        messages: result?.thread?.messages || [],
+      })
+    );
+  }
+
+  if (url.pathname === '/api/contact/reply' && req.method === 'POST') {
+    const body = await readJson();
+    const callerKey = String(body?.userKey || headerUserKey || '').trim();
+    const callerRecord = loadUserSession(callerKey, headerSecret, headerToken);
+    if (!checkIsAdminRecord(callerKey, callerRecord)) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ ok: false, message: 'Ruxsat rad etildi.' }));
+    }
+    const tgBase = `https://api.telegram.org/bot${BOT_TOKEN}`;
+    const resReply = await deliverAdminContactReply(tgBase, {
+      threadId: body?.threadId,
+      text: body?.text,
+    });
+    if (!resReply.ok) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify(resReply));
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify(resReply));
+  }
+
   if (url.pathname === '/api/reminders/notify' && req.method === 'POST') {
     const body = await readJson();
     const userKey = String(body?.userKey || headerUserKey || '').trim();
@@ -2841,7 +3184,65 @@ const NEGATIVE = [
   rx('minnatdorlik bildirdi'), rx('lavozimiga tanlov'), rx('operatori lavozimiga'),
   rx('stajyor lavozimiga'), rx('rasmiy sahifalari\\s*:')
 ];
-const ACTION = rx(`muddat|deadline|ro${AP}yxatdan|qabul|ariza|topshir|registrat|https?://|t\\.me/`);
+const ACTION = rx(`muddat|deadline|ro${AP}yxatdan|qabul|ariza|topshir|registrat|forms\\.gle|tally\\.so|docs\\.google\\.com/forms`);
+
+// 0. YANGILIKLAR VA SPORT HISOBOTLARI (Kun.uz, Championat.asia, shaxmat/futbol partiyalari) — QAT'IY rad etiladi!
+const NEWS_OUTLET_HANDLE_OR_DOMAIN_RE = /(?:^|[^a-z0-9])(kunuz|kun\.uz|daryo|daryouz|gazeta\.uz|gazetauz|qalampir|xabar\.uz|xabaruz|uzauz|uza\.uz|championat\.asia|championatasia|tribuna\.uz|tribunauz|sportuz|sports\.uz|futboltv|upl\.uz|upluz|podrobno|repost\.uz|repostuz|nova24|uznews|darakchi|zamonuz|hudud24|effectuz|sputnikuz|bbcuzbek|ozodlik|rost24|anhor\.uz)(?:[a-z0-9_]*)(?=$|[^a-z0-9])/i;
+
+const SPORTS_OR_NEWS_REPORT_RE = new RegExp(
+  [
+    "g'?alaba\\s+qozon",
+    "ustidan\\s+g'?alaba",
+    "mag'?lub\\s+(?:et|qil|bo'?l)",
+    "taslim\\s+(?:qil|et)",
+    "durang\\s+qayd",
+    "hisobda\\s+oldinga",
+    "umumiy\\s+hisobni",
+    "hisobida\\s+(?:g'?alaba|mag'?lub|durang)",
+    "hisobi\\s+bilan\\s+(?:g'?alaba|yut|mag'?lub)",
+    "\\bfide\\b",
+    "shaxmatchi",
+    "grossmeyster",
+    "(?:birinchi|ikkinchi|uchinchi|to'?rtinchi|beshinchi|oltinchi|yettinchi|sakkizinchi|navbatdagi)\\s+partiya",
+    "partiyasida",
+    "\\d+-yurish",
+    "taxtada\\s+ustunlik",
+    "amaldagi\\s+jahon\\s+chempion",
+    "jahon\\s+chempion(?:i|ati(?:ning|da))",
+    "futbolchi",
+    "bokschi",
+    "kurashchi",
+    "darvozabon",
+    "hujumchi",
+    "himoyachi",
+    "penalti",
+    "qizil\\s+kartochka",
+    "sariq\\s+kartochka",
+    "\\bofsayd\\b",
+    "chempionlar\\s+ligasi",
+    "yevropa\\s+ligasi",
+    "premyer[-\\s]?liga",
+    "\\bla\\s+liga\\b",
+    "\\bseriya\\s+a\\b",
+    "bundesliga",
+    "superliga",
+    "\\bufc\\b",
+    "\\bfifa\\b",
+    "\\buefa\\b",
+    "\\bnba\\b",
+    "\\batp\\b",
+    "\\bwta\\b",
+    "nokaut",
+    "raqib(?:ini|iga|i\\s+ustidan)",
+    "oltin\\s+medal",
+    "kumush\\s+medal",
+    "bronza\\s+medal",
+    "medal(?:ini|ni)?\\s+qo'?lga",
+    "(?:\\b\\d{1,2}\\s*:\\s*\\d{1,2}\\b).{0,45}(?:hisob|partiya|taym|set|raund|gol|match|durang|g'?alaba)",
+    "(?:hisob|partiya|taym|set|raund|gol|match|durang|g'?alaba).{0,45}(?:\\b\\d{1,2}\\s*:\\s*\\d{1,2}\\b)",
+  ].join('|'),
+  'i'
+);
 
 // 1. TABRIK VA G'OLIBLAR ELONI — qaysi bo'limda bo'lishidan qat'i nazar DOIM rad etiladi (faqat bo'ladigan tadbirlar qoladi!)
 const CONGRATS_OR_WINNER_RE = new RegExp(
@@ -2854,6 +3255,7 @@ const CONGRATS_OR_WINNER_RE = new RegExp(
     'sertifikat(?:lar)?\\s+topshirildi', 'diplom\\s+bilan\\s+taqdir', "yo'?llanma\\s+oldi",
     "natija(?:lar)?\\s+qayd\\s+et", "natijalariga\\s+ko'?ra", "natijalari\\s+e'?lon",
     'zafar\\s+quchdi', 'yutuqlari!?$', 'yutuqqa\\s+erishdi',
+    "g'?alaba\\s+qozon", "ustidan\\s+g'?alaba", "taslim\\s+qil", "mag'?lub\\s+et", "hisobda\\s+oldinga", "durang\\s+qayd",
     'congratulations', '\\bcongrats\\b', 'winners\\s+announced', 'won\\s+(?:1st|2nd|3rd|first|second|third)',
     'pozdravlya', 'pobeditel', 'zanyal[a-z\\s]{0,16}mesto', 'nagradili', '\\bitogi\\b'
   ].join('|'),
@@ -2879,7 +3281,22 @@ const PAST_RECAP_RE = new RegExp(
   'i'
 );
 
-// 3. ANIQ KELGUSI E'LON / QABUL OCHIQ BELGISI
+// 3. ANIQ ISHTIROK VA RO'YXATDAN O'TISH CHAQIRUVI (oddiy "o'tkaziladi" yangiligidan farqlash uchun)
+const PARTICIPATION_CTA_RE = new RegExp(
+  [
+    'qabul\\s+(?:boshlandi|ochiq|qilinmoqda|davom\\s+etmoqda)',
+    'ariza(?:lar)?\\s+(?:qabuli|topshir)',
+    "ro'?yxatdan\\s+o'?t(?:ing|ish)",
+    'hujjat\\s+topshir', 'maqola(?:lar)?\\s+qabuli', 'tezis(?:lar)?\\s+qabuli',
+    'ishtirok\\s+eting', 'qatnashing', 'taklif\\s+(?:etamiz|qilamiz)', 'kutib\\s+qolamiz',
+    'oxirgi\\s+muddat', '\\bdeadline\\b', 'apply\\s+now', 'registration\\s+(?:is\\s+)?open',
+    'register\\s+now', 'call\\s+for\\s+papers', 'forms\\.gle', 'tally\\.so', 'docs\\.google\\.com/forms',
+    "mukofot\\s+jamg'?armasi", "sovrin\\s+jamg'?armasi"
+  ].join('|'),
+  'i'
+);
+
+// 4. ANIQ KELGUSI E'LON / QABUL OCHIQ BELGISI
 const UPCOMING_CTA_RE = new RegExp(
   [
     "bo'?lib\\s+o'?tadi", "o'?tkaziladi", 'boshlanadi', 'start\\s+oladi', 'start\\s+beriladi',
@@ -2966,6 +3383,15 @@ function classifyPost(text, handle, channelTitle, messageId, enabled, forcedModu
   const scoringText = normalizeUzbekTextForClassifier((meaningfulLines.length > 0 ? meaningfulLines : rawLines).join('\n'));
   const lower = scoringText.toLowerCase();
 
+  // Sport match hisobotlari (shaxmat partiyasi, futbol, gollar, FIDE, Kun.uz hisoboti) hech qachon musobaqa e'loni emas!
+  if (SPORTS_OR_NEWS_REPORT_RE.test(lower)) return null;
+
+  const hasParticipationCta = PARTICIPATION_CTA_RE.test(lower);
+  const metaNorm = normalizeUzbekTextForClassifier(`${handle || ''} ${channelTitle || ''} ${clean}`);
+  if (NEWS_OUTLET_HANDLE_OR_DOMAIN_RE.test(metaNorm) && !hasParticipationCta) {
+    return null;
+  }
+
   let best = forcedModule || null;
   let bestScore = forcedModule ? 99 : 0;
   if (!forcedModule) {
@@ -2994,7 +3420,11 @@ function classifyPost(text, handle, channelTitle, messageId, enabled, forcedModu
   const hasUpcomingCta = UPCOMING_CTA_RE.test(lower);
   if (PAST_RECAP_RE.test(lower)) {
     // Bo'lib o'tgan hisobot faqatgina kelgusi aniq sana VA yangi qabul/ro'yxatdan o'tish chaqiruvi bo'lsagina ruxsat etiladi
-    if (!(d.found && !d.expired && hasUpcomingCta)) return null;
+    if (!(d.found && !d.expired && hasParticipationCta)) return null;
+  }
+  if (best === 'competitions' && !forcedModule) {
+    const explicitCompTerm = /hackathon|xakaton|hakaton|ideathon|datathon|olimpiada|olympiad|\btanlov\b|case[-\s]?championship|coding[-\s]?challenge/i.test(lower);
+    if (!explicitCompTerm && !hasParticipationCta) return null;
   }
   if (!d.found) {
     // Kelajak sanasi ko'rsatilmagan bo'lsa, faqat aniq kelgusi e'lon / ochiq qabul chaqiruvi bo'lsagina qoldiramiz
