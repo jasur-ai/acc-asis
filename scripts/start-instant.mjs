@@ -2543,7 +2543,7 @@ const SIGNALS = {
   },
 };
 
-// "Yopildi" / "O'tib ketdi" / "Yangilik" turidagi inkor: bunday e'lonlar chiqmaydi
+// "Yopildi" / "O'tib ketdi" / "Tabriklaymiz" / "G'oliblar" turidagi inkor: bo'lib o'tgan va tabrik postlari QAT'IY rad etiladi!
 const NEGATIVE = [
   rx('\\bkonsert'), rx('\\bkontsert'), rx('\\bconcert'), rx('\\bkino\\b'),
   rx('chegirma'), rx('\\baksiya\\b'), rx('sotiladi'), rx('\\bvakansiya'),
@@ -2554,32 +2554,85 @@ const NEGATIVE = [
   rx('stajyor lavozimiga'), rx('rasmiy sahifalari\\s*:')
 ];
 const ACTION = rx(`muddat|deadline|ro${AP}yxatdan|qabul|ariza|topshir|registrat|https?://|t\\.me/`);
-const CLOSED = [
-  rx('\\byopildi'), rx('yakunlandi'), rx('\\btugadi'), rx('tugallandi'),
-  rx(`qabul (to${AP}xtatildi|yopildi|tugadi)`), rx('muddati (tugadi|o.tdi)'),
-  rx(`bo${AP}lib o${AP}t(di|gan)`), rx(`o${AP}tkazildi`), rx('tashkil etildi'),
-  rx(`bag${AP}ishlandi`), rx('tahlil qilindi'), rx('tashrif buyurdi'),
-  rx(`yo${AP}llanma oldi`), rx('natija qayd etib'), rx('natijalariga ko.ra'),
-  rx('taassurotlarga boy'), rx(`ta${AP}surotlarga boy`), rx('keldingizmi'),
-  rx('yutuqlari!?$'), rx('\\bclosed\\b'), rx('registration (is )?closed'),
-  rx('g.oliblar e.lon qilindi'), rx('tabriklaymiz'), rx('taqdirlandi'),
-  rx('g.olib bo.ldi'), rx('sovrindori bo.ldi'), rx('fotolavha'),
-  rx('yakuniga yetdi'), rx('natijalari e.lon')
-];
+
+// 1. TABRIK VA G'OLIBLAR ELONI — qaysi bo'limda bo'lishidan qat'i nazar DOIM rad etiladi (faqat bo'ladigan tadbirlar qoladi!)
+const CONGRATS_OR_WINNER_RE = new RegExp(
+  [
+    'tabrik', 'tabriklay', 'muborak', 'qutlaymiz', 'qutlov', 'faxrlanamiz', 'olqishlaymiz',
+    "o'?rinni\\s+egalla", "o'?rinni\\s+qo'?lga\\s+kirit", "o'?ringa\\s+sazovor", "faxrli\\s+o'?rin", "sovrinli\\s+o'?rin",
+    "g'?olib\\s+bo'?l(?:di|ishdi|gan)?", "g'?olib\\s+chiqdi", "g'?oliblikni\\s+qo'?lga",
+    "g'?oliblar(?:i|imiz)?\\s+(?:e'?lon\\s+qilindi|aniqlandi|ma'?lum|taqdirlandi)",
+    "sovrindor(?:i|lari)?\\s+bo'?l(?:di|ishdi)", 'taqdirlandi', 'taqdirlanishdi', 'mukofotlandi',
+    'sertifikat(?:lar)?\\s+topshirildi', 'diplom\\s+bilan\\s+taqdir', "yo'?llanma\\s+oldi",
+    "natija(?:lar)?\\s+qayd\\s+et", "natijalariga\\s+ko'?ra", "natijalari\\s+e'?lon",
+    'zafar\\s+quchdi', 'yutuqlari!?$', 'yutuqqa\\s+erishdi',
+    'congratulations', '\\bcongrats\\b', 'winners\\s+announced', 'won\\s+(?:1st|2nd|3rd|first|second|third)',
+    'pozdravlya', 'pobeditel', 'zanyal[a-z\\s]{0,16}mesto', 'nagradili', '\\bitogi\\b'
+  ].join('|'),
+  'i'
+);
+
+// 2. BO'LIB O'TGAN TADBIR / HISOBOT / NATIJALAR — o'tgan zamon postlari
+const PAST_RECAP_RE = new RegExp(
+  [
+    '\\byopildi', 'yakunlandi', '\\btugadi', 'tugallandi',
+    "qabul\\s+(?:to'?xtatildi|yopildi|tugadi)", "muddati\\s+(?:tugadi|o'?tdi)",
+    "bo'?lib\\s+o'?t(?:di|gan)", "o'?tkazil(?:di|gan)", 'tashkil\\s+(?:etildi|qilindi)',
+    "bag'?ishlandi", 'tahlil\\s+qilindi', 'tashrif\\s+buyurd',
+    'nihoyasiga\\s+yetdi', 'yakuniga\\s+yetdi', 'sarhisob',
+    'fotolavha', 'fotohisobot', 'videolavha', 'videohisobot',
+    "taassurotlarga\\s+boy", "ta'?surotlarga\\s+boy", 'keldingizmi\\??',
+    'ishtirok\\s+(?:etdi|etishdi)', 'qatnash(?:di|ishdi)', 'bellash(?:di|ishdi)',
+    'kuch\\s+sinashdi', 'himoya\\s+qildi', 'taqdimot\\s+qildi',
+    'minnatdorchilik', 'registration\\s+(?:is\\s+)?closed', '\\bclosed\\b',
+    'took\\s+place', 'was\\s+held', 'wrapped\\s+up',
+    'zavershil', 'prosh(?:el|yol|la|li)', 'sostoyal', 'fotoo?tch'
+  ].join('|'),
+  'i'
+);
+
+// 3. ANIQ KELGUSI E'LON / QABUL OCHIQ BELGISI
+const UPCOMING_CTA_RE = new RegExp(
+  [
+    "bo'?lib\\s+o'?tadi", "o'?tkaziladi", 'boshlanadi', 'start\\s+oladi', 'start\\s+beriladi',
+    'qabul\\s+(?:boshlandi|ochiq|qilinmoqda|davom\\s+etmoqda)',
+    'ariza(?:lar)?\\s+qabuli', "ro'?yxatdan\\s+o'?t(?:ing|ish)",
+    'ariza\\s+topshir', 'hujjat\\s+topshir', 'maqola(?:lar)?\\s+qabuli', 'tezis(?:lar)?\\s+qabuli',
+    'taklif\\s+(?:etamiz|qilamiz)', 'kutib\\s+qolamiz', "e'?lon\\s+qil(?:amiz|adi)",
+    'oxirgi\\s+muddat', '\\bdeadline\\b', 'apply\\s+now', 'registration\\s+(?:is\\s+)?open',
+    'register\\s+now', 'call\\s+for\\s+papers', 'forms\\.gle', 'tally\\.so', 'docs\\.google\\.com/forms'
+  ].join('|'),
+  'i'
+);
+
 const PRIORITY = ['scholarships', 'volunteering', 'competitions', 'conferences', 'events'];
 const BOILERPLATE_FOOTER_RE = /^(?:👉|📢|🔗|📲|\s)*(?:@\w+|https?:\/\/t\.me\/\w+|kanal(?:imiz)?ga obuna|bizning ijtimoiy|rasmiy sahifa|telegram\s*\|\s*instagram)/i;
 const GENERIC_HEADER_RE = /^(?:e['‘’`ʻʼ]?lon|diqqat|eslatma|e['‘’`ʻʼ]?tirof|etirof|demak|yangilik)[!.,:\s]*$|^[0-9\uFE0F\u20E3\s]+$/iu;
 
+const CYR_TO_LAT_CLASSIFIER = {
+  а:'a', б:'b', в:'v', г:'g', д:'d', е:'e', ё:'yo', ж:'j', з:'z', и:'i',
+  й:'y', к:'k', л:'l', м:'m', н:'n', о:'o', п:'p', р:'r', с:'s', т:'t',
+  у:'u', ф:'f', х:'x', ц:'ts', ч:'ch', ш:'sh', щ:'sh', ъ:"'", ы:'i', ь:'',
+  э:'e', ю:'yu', я:'ya', ў:"o'", қ:'q', ғ:"g'", ҳ:'h'
+};
+
 function normalizeUzbekTextForClassifier(raw) {
-  return String(raw || '')
+  let s = String(raw || '')
     .normalize('NFKC')
-    .replace(/[öɵŏø]/gi, "o'")
-    .replace(/[şš]/gi, 'sh')
-    .replace(/[çč]/gi, 'ch')
-    .replace(/[ğģ]/gi, "g'")
-    .replace(/[ḩḥ]/gi, 'h')
+    .toLowerCase()
+    .replace(/[öɵŏø]/g, "o'")
+    .replace(/[şš]/g, 'sh')
+    .replace(/[çč]/g, 'ch')
+    .replace(/[ğģ]/g, "g'")
+    .replace(/[ḩḥ]/g, 'h')
     .replace(/ı/g, 'i')
     .replace(/[‘’`ʻʼ]/g, "'");
+  let out = '';
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    out += CYR_TO_LAT_CLASSIFIER[ch] !== undefined ? CYR_TO_LAT_CLASSIFIER[ch] : ch;
+  }
+  return out;
 }
 
 const UZ_MONTHS = { yanvar: 0, fevral: 1, mart: 2, aprel: 3, may: 4, iyun: 5, iyul: 6, avgust: 7, sentabr: 8, sentyabr: 8, oktabr: 9, oktyabr: 9, noyabr: 10, dekabr: 11 };
@@ -2644,12 +2697,20 @@ function classifyPost(text, handle, channelTitle, messageId, enabled, forcedModu
     if (/ob-havo|harorat\s*[+\-]|donald tramp|rasmiy sahifalari\s*:|lavozimiga tanlov/i.test(lower)) return null;
   }
 
+  // Tabrik, g'oliblar e'loni va mukofotlash postlarini barcha bo'limlarda QAT'IY rad etamiz!
+  if (CONGRATS_OR_WINNER_RE.test(lower)) return null;
+
   const d = findFutureDate(clean);
-  if (CLOSED.some((c) => c.test(lower))) return null; // yopilgan / o'tib ketgan
   if (d.expired) return null; // postdagi barcha sanalar o'tib ketgan
+
+  const hasUpcomingCta = UPCOMING_CTA_RE.test(lower);
+  if (PAST_RECAP_RE.test(lower)) {
+    // Bo'lib o'tgan hisobot faqatgina kelgusi aniq sana VA yangi qabul/ro'yxatdan o'tish chaqiruvi bo'lsagina ruxsat etiladi
+    if (!(d.found && !d.expired && hasUpcomingCta)) return null;
+  }
   if (!d.found) {
-    // Sana yo'q bo'lsa ham, harakatga chaqiruvi (link, ro'yxatdan o'tish, qabul) yoki kuchli signali (bestScore >= 4) bor postlarni o'tkazib yubormaymiz
-    if (!forcedModule && bestScore < 4 && !ACTION.test(lower)) return null;
+    // Kelajak sanasi ko'rsatilmagan bo'lsa, faqat aniq kelgusi e'lon / ochiq qabul chaqiruvi bo'lsagina qoldiramiz
+    if (!forcedModule && !hasUpcomingCta) return null;
   }
 
   const lines = meaningfulLines.length > 0 ? meaningfulLines : rawLines;
