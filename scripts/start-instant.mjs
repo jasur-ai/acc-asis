@@ -52,20 +52,29 @@ if (fs.existsSync(newWelcomeImg)) {
   } catch {}
 }
 
-// Multi-User Isolated Session Store + Admin Telemetry (Admin ID: 8004724563)
+// Multi-User Isolated Session Store + Permanent All-Time User Registry + Admin Telemetry (Admin ID: 8004724563)
 function loadAllUsersDb() {
   if (!fs.existsSync(USERS_DB_FILE)) {
-    return { users: {}, botVisitors: {}, dailyActivity: {} };
+    return { users: {}, botVisitors: {}, userRegistry: {}, dailyActivity: {}, allTimeTotals: { scans: 0, messagesRead: 0, insightsFound: 0 } };
   }
   try {
     const parsed = JSON.parse(fs.readFileSync(USERS_DB_FILE, 'utf8'));
     return {
       users: parsed && typeof parsed.users === 'object' ? parsed.users : {},
       botVisitors: parsed && typeof parsed.botVisitors === 'object' ? parsed.botVisitors : {},
+      userRegistry: parsed && typeof parsed.userRegistry === 'object' ? parsed.userRegistry : {},
       dailyActivity: parsed && typeof parsed.dailyActivity === 'object' ? parsed.dailyActivity : {},
+      allTimeTotals:
+        parsed && typeof parsed.allTimeTotals === 'object'
+          ? {
+              scans: Number(parsed.allTimeTotals.scans || 0),
+              messagesRead: Number(parsed.allTimeTotals.messagesRead || 0),
+              insightsFound: Number(parsed.allTimeTotals.insightsFound || 0),
+            }
+          : { scans: 0, messagesRead: 0, insightsFound: 0 },
     };
   } catch {
-    return { users: {}, botVisitors: {}, dailyActivity: {} };
+    return { users: {}, botVisitors: {}, userRegistry: {}, dailyActivity: {}, allTimeTotals: { scans: 0, messagesRead: 0, insightsFound: 0 } };
   }
 }
 
@@ -85,6 +94,140 @@ function todayKey() {
   return `${y}-${m}-${day}`;
 }
 
+function cleanPhoneKeyDigits(phone) {
+  return String(phone || '').replace(/\D/g, '');
+}
+
+function isMeaningfulName(name) {
+  const n = String(name || '').trim();
+  return Boolean(n && n !== 'Foydalanuvchi' && n !== 'Profil' && n !== 'Anonim');
+}
+
+function resolveCanonicalRegistryKey(db, { telegramId = '', phoneNumber = '', userKey = '' }) {
+  const tgId = String(telegramId || '').replace(/^tg_/, '').trim();
+  if (/^\d+$/.test(tgId)) return tgId;
+  if (userKey && /^tg_\d+$/.test(userKey)) return userKey.slice(3);
+
+  const phoneDigits = cleanPhoneKeyDigits(phoneNumber);
+  if (phoneDigits.length >= 7) {
+    const existingByPhone = Object.entries(db.userRegistry || {}).find(
+      ([, r]) => r && cleanPhoneKeyDigits(r.phoneNumber) === phoneDigits
+    );
+    if (existingByPhone) return existingByPhone[0];
+    return `phone_${phoneDigits}`;
+  }
+
+  if (userKey) {
+    const existingByUserKey = Object.entries(db.userRegistry || {}).find(
+      ([, r]) => r && Array.isArray(r.userKeys) && r.userKeys.includes(userKey)
+    );
+    if (existingByUserKey) return existingByUserKey[0];
+    return userKey;
+  }
+  return '';
+}
+
+function upsertUserRegistry(db, patch = {}) {
+  if (!db) return null;
+  if (!db.userRegistry || typeof db.userRegistry !== 'object') db.userRegistry = {};
+
+  const now = Date.now();
+  const rawTgId = String(patch.telegramId || '').replace(/^tg_/, '').trim();
+  const tgId = /^\d+$/.test(rawTgId)
+    ? rawTgId
+    : patch.userKey && /^tg_\d+$/.test(patch.userKey)
+    ? patch.userKey.slice(3)
+    : '';
+  const phone = String(patch.phoneNumber || '').trim();
+  const phoneDigits = cleanPhoneKeyDigits(phone);
+
+  let canonKey = resolveCanonicalRegistryKey(db, {
+    telegramId: tgId,
+    phoneNumber: phone,
+    userKey: patch.userKey || '',
+  });
+  if (!canonKey) return null;
+
+  let prev = db.userRegistry[canonKey] || {};
+
+  // Agar avval phone_... yoki dev_... ostida saqlangan bo'lsa va endi Telegram ID aniq bo'lsa, bitta yozuvga birlashtiramiz
+  if (/^\d+$/.test(canonKey)) {
+    const aliasesToMerge = [];
+    for (const [k, rec] of Object.entries(db.userRegistry)) {
+      if (!rec || k === canonKey) continue;
+      const matchesPhone = phoneDigits.length >= 7 && cleanPhoneKeyDigits(rec.phoneNumber) === phoneDigits;
+      const matchesUserKey = patch.userKey && (k === patch.userKey || (Array.isArray(rec.userKeys) && rec.userKeys.includes(patch.userKey)));
+      if (matchesPhone || matchesUserKey) {
+        aliasesToMerge.push([k, rec]);
+      }
+    }
+    for (const [aliasKey, aliasRec] of aliasesToMerge) {
+      prev = {
+        ...aliasRec,
+        ...prev,
+        firstSeenAt: Math.min(prev.firstSeenAt || now, aliasRec.firstSeenAt || now),
+        firstName: isMeaningfulName(prev.firstName) ? prev.firstName : aliasRec.firstName,
+        username: prev.username || aliasRec.username || '',
+        phoneNumber: prev.phoneNumber || aliasRec.phoneNumber || '',
+        hasUsedBot: Boolean(prev.hasUsedBot || aliasRec.hasUsedBot),
+        hasUsedMiniApp: Boolean(prev.hasUsedMiniApp || aliasRec.hasUsedMiniApp),
+        botStartsCount: Math.max(prev.botStartsCount || 0, aliasRec.botStartsCount || 0),
+        totalScans: (prev.totalScans || 0) + (aliasRec.totalScans || 0),
+        totalMessagesRead: (prev.totalMessagesRead || 0) + (aliasRec.totalMessagesRead || 0),
+        totalInsightsFound: Math.max(prev.totalInsightsFound || 0, aliasRec.totalInsightsFound || 0),
+        userKeys: Array.from(new Set([...(prev.userKeys || []), ...(aliasRec.userKeys || [])])),
+      };
+      delete db.userRegistry[aliasKey];
+    }
+  }
+
+  const nextUserKeys = Array.from(
+    new Set([...(Array.isArray(prev.userKeys) ? prev.userKeys : []), ...(patch.userKey ? [patch.userKey] : [])])
+  );
+  if (tgId && !nextUserKeys.includes(`tg_${tgId}`)) nextUserKeys.push(`tg_${tgId}`);
+
+  const nextName = isMeaningfulName(patch.firstName)
+    ? patch.firstName
+    : isMeaningfulName(prev.firstName)
+    ? prev.firstName
+    : patch.firstName || prev.firstName || 'Foydalanuvchi';
+
+  let nextStatus = prev.authStatus || 'bot_only';
+  if (patch.authStatus) {
+    if (patch.authStatus === 'connected' || patch.authStatus === 'logged_out' || patch.authStatus === 'session_expired') {
+      nextStatus = patch.authStatus;
+    } else if (nextStatus !== 'connected') {
+      nextStatus = patch.authStatus;
+    }
+  }
+
+  db.userRegistry[canonKey] = {
+    canonicalId: canonKey,
+    telegramId: tgId || prev.telegramId || '',
+    userKeys: nextUserKeys,
+    firstName: nextName,
+    username: patch.username || prev.username || '',
+    phoneNumber: phone || prev.phoneNumber || '',
+    hasUsedBot: Boolean(prev.hasUsedBot || patch.hasUsedBot),
+    hasUsedMiniApp: Boolean(prev.hasUsedMiniApp || patch.hasUsedMiniApp),
+    authStatus: nextStatus,
+    botStartsCount: Number(prev.botStartsCount || 0) + Number(patch.incBotStarts || 0),
+    channelsCount: patch.channelsCount !== undefined ? Math.max(Number(patch.channelsCount || 0), 0) : Number(prev.channelsCount || 0),
+    foldersCount: patch.foldersCount !== undefined ? Math.max(Number(patch.foldersCount || 0), 0) : Number(prev.foldersCount || 0),
+    insightsCount: patch.insightsCount !== undefined ? Number(patch.insightsCount || 0) : Number(prev.insightsCount || 0),
+    savedRemindersCount: patch.savedRemindersCount !== undefined ? Number(patch.savedRemindersCount || 0) : Number(prev.savedRemindersCount || 0),
+    totalScans: Number(prev.totalScans || 0) + Number(patch.incScans || 0),
+    totalMessagesRead: Number(prev.totalMessagesRead || 0) + Number(patch.incMessagesRead || 0),
+    totalInsightsFound: Number(prev.totalInsightsFound || 0) + Number(patch.incInsightsFound || 0),
+    lastScanMs: patch.lastScanMs !== undefined ? Number(patch.lastScanMs || 0) : Number(prev.lastScanMs || 0),
+    firstSeenAt: Math.min(prev.firstSeenAt || now, patch.firstSeenAt || now),
+    lastSeenAt: Math.max(prev.lastSeenAt || 0, patch.lastSeenAt || now),
+    isAdmin: Boolean(prev.isAdmin || tgId === ADMIN_TELEGRAM_ID),
+  };
+
+  return db.userRegistry[canonKey];
+}
+
 function recordBotVisitor(fromUser) {
   if (!fromUser || !fromUser.id) return { startsCount: 1, isFirstStart: true };
   const db = loadAllUsersDb();
@@ -92,14 +235,25 @@ function recordBotVisitor(fromUser) {
   const prev = db.botVisitors[id] || {};
   const prevCount = Number(prev.startsCount || 0);
   const nextCount = prevCount + 1;
+  const fullName = [fromUser.first_name, fromUser.last_name].filter(Boolean).join(' ') || 'Foydalanuvchi';
   db.botVisitors[id] = {
     telegramId: id,
-    firstName: [fromUser.first_name, fromUser.last_name].filter(Boolean).join(' ') || 'Foydalanuvchi',
+    firstName: fullName,
     username: fromUser.username || prev.username || '',
     firstSeenAt: prev.firstSeenAt || Date.now(),
     lastSeenAt: Date.now(),
     startsCount: nextCount,
   };
+  upsertUserRegistry(db, {
+    telegramId: id,
+    userKey: `tg_${id}`,
+    firstName: fullName,
+    username: fromUser.username || '',
+    hasUsedBot: true,
+    authStatus: 'bot_only',
+    incBotStarts: 1,
+    lastSeenAt: Date.now(),
+  });
   saveAllUsersDb(db);
   return {
     ...db.botVisitors[id],
@@ -124,11 +278,32 @@ function recordScanTelemetry(userKey, messagesRead, insightsFound, elapsedMs) {
   }
   db.dailyActivity[tk] = dayRec;
 
-  if (userKey && db.users[userKey]) {
-    db.users[userKey].scansCount = (db.users[userKey].scansCount || 0) + 1;
-    db.users[userKey].lastScanElapsedMs = elapsedMs;
-    db.users[userKey].updatedAt = Date.now();
+  if (!db.allTimeTotals) db.allTimeTotals = { scans: 0, messagesRead: 0, insightsFound: 0 };
+  db.allTimeTotals.scans += 1;
+  db.allTimeTotals.messagesRead += messagesRead;
+  db.allTimeTotals.insightsFound += insightsFound;
+
+  const uRec = userKey ? db.users[userKey] : null;
+  if (uRec) {
+    uRec.scansCount = (uRec.scansCount || 0) + 1;
+    uRec.lastScanElapsedMs = elapsedMs;
+    uRec.updatedAt = Date.now();
   }
+  upsertUserRegistry(db, {
+    userKey,
+    telegramId: uRec?.session?.telegramId || '',
+    phoneNumber: uRec?.session?.phoneNumber || '',
+    firstName: uRec?.session?.firstName || '',
+    username: uRec?.session?.username || '',
+    hasUsedMiniApp: true,
+    authStatus: uRec ? 'connected' : undefined,
+    incScans: 1,
+    incMessagesRead: messagesRead,
+    incInsightsFound: insightsFound,
+    insightsCount: insightsFound,
+    lastScanMs: elapsedMs,
+    lastSeenAt: Date.now(),
+  });
   saveAllUsersDb(db);
 }
 
@@ -207,12 +382,28 @@ function saveUserSession(userKey, data) {
   if (!userKey || !data || !data.sessionString) return;
   const db = loadAllUsersDb();
   const prev = db.users[userKey] || {};
-  db.users[userKey] = {
+  const merged = {
     ...prev,
     ...data,
     createdAt: prev.createdAt || Date.now(),
     updatedAt: Date.now(),
   };
+  db.users[userKey] = merged;
+  const s = merged.session || {};
+  upsertUserRegistry(db, {
+    userKey,
+    telegramId: s.telegramId || '',
+    phoneNumber: s.phoneNumber || '',
+    firstName: s.firstName || '',
+    username: s.username || '',
+    hasUsedMiniApp: true,
+    authStatus: 'connected',
+    channelsCount: Array.isArray(merged.chats) && merged.chats.length > 0 ? merged.chats.length : s.connectedChannelsCount,
+    foldersCount: Array.isArray(merged.folders) ? merged.folders.length : undefined,
+    insightsCount: Array.isArray(merged.insights) ? merged.insights.length : undefined,
+    savedRemindersCount: Array.isArray(merged.savedReminders) ? merged.savedReminders.length : undefined,
+    lastSeenAt: Date.now(),
+  });
   saveAllUsersDb(db);
 }
 
@@ -245,6 +436,16 @@ async function purgeDeadSessionToken(deadToken) {
   let changed = false;
   for (const [uk, rec] of Object.entries(db.users || {})) {
     if (rec && rec.sessionString === deadToken) {
+      upsertUserRegistry(db, {
+        userKey: uk,
+        telegramId: rec.session?.telegramId || '',
+        phoneNumber: rec.session?.phoneNumber || '',
+        firstName: rec.session?.firstName || '',
+        username: rec.session?.username || '',
+        hasUsedMiniApp: true,
+        authStatus: 'session_expired',
+        lastSeenAt: rec.updatedAt || Date.now(),
+      });
       delete db.users[uk];
       changed = true;
     }
@@ -288,7 +489,18 @@ function clearUserSession(userKey, extra = {}) {
 
   let changed = false;
   for (const uk of keysToDelete) {
-    if (db.users[uk]) {
+    const rec = db.users[uk];
+    if (rec) {
+      upsertUserRegistry(db, {
+        userKey: uk,
+        telegramId: rec.session?.telegramId || telegramId || '',
+        phoneNumber: rec.session?.phoneNumber || '',
+        firstName: rec.session?.firstName || '',
+        username: rec.session?.username || '',
+        hasUsedMiniApp: true,
+        authStatus: 'logged_out',
+        lastSeenAt: Date.now(),
+      });
       delete db.users[uk];
       changed = true;
     }
@@ -1470,6 +1682,63 @@ async function handleRequest(req, res) {
     const botVisitorRecords = Object.values(db.botVisitors || {});
     const now = Date.now();
 
+    // Barcha manbalardan (userRegistry + users + botVisitors) yagona deduplikatsiyalangan UMUMIY foydalanuvchilar bazasini yig'amiz!
+    const workingDb = {
+      ...db,
+      userRegistry: JSON.parse(JSON.stringify(db.userRegistry || {})),
+    };
+    let registryHydrated = false;
+
+    for (const u of userRecords) {
+      const s = u.session || {};
+      const resEntry = upsertUserRegistry(workingDb, {
+        userKey: u.userKey,
+        telegramId: s.telegramId || '',
+        phoneNumber: s.phoneNumber || '',
+        firstName: s.firstName || '',
+        username: s.username || '',
+        hasUsedMiniApp: true,
+        authStatus: 'connected',
+        channelsCount: (u.chats || []).length || s.connectedChannelsCount || 0,
+        foldersCount: (u.folders || []).length || 0,
+        insightsCount: Array.isArray(u.insights) ? u.insights.length : 0,
+        savedRemindersCount: Array.isArray(u.savedReminders) ? u.savedReminders.length : 0,
+        firstSeenAt: u.createdAt || now,
+        lastSeenAt: u.updatedAt || u.createdAt || now,
+      });
+      if (resEntry && !db.userRegistry?.[resEntry.canonicalId]) registryHydrated = true;
+    }
+
+    for (const bv of botVisitorRecords) {
+      const resEntry = upsertUserRegistry(workingDb, {
+        telegramId: bv.telegramId || '',
+        userKey: bv.telegramId ? `tg_${bv.telegramId}` : '',
+        firstName: bv.firstName || '',
+        username: bv.username || '',
+        hasUsedBot: true,
+        authStatus: 'bot_only',
+        firstSeenAt: bv.firstSeenAt || now,
+        lastSeenAt: bv.lastSeenAt || bv.firstSeenAt || now,
+      });
+      if (resEntry) {
+        resEntry.botStartsCount = Math.max(resEntry.botStartsCount || 0, Number(bv.startsCount || 1));
+        if (!db.userRegistry?.[resEntry.canonicalId]) registryHydrated = true;
+      }
+    }
+
+    if (registryHydrated) {
+      db.userRegistry = workingDb.userRegistry;
+      saveAllUsersDb(db);
+    }
+
+    // Jonli MTProto online sessiyalarini (userKey, tg_<id> va sessionString bo'yicha) aniq tekshiramiz
+    const onlineTokens = new Set();
+    const onlineKeys = new Set();
+    for (const [k, conn] of userClientsMap.entries()) {
+      onlineKeys.add(k);
+      if (conn?.sessionString) onlineTokens.add(conn.sessionString);
+    }
+
     let totalChannels = 0;
     let totalMessagesScanned = 0;
     let totalInsightsFound = 0;
@@ -1477,6 +1746,12 @@ async function handleRequest(req, res) {
     let scanSpeedSum = 0;
     let scanSpeedCount = 0;
     let active24hUsers = 0;
+    let active7dUsers = 0;
+    let onlineSessionsCount = 0;
+    let connectedActiveCount = 0;
+    let miniAppUsersCount = 0;
+    let botOnlyUsersCount = 0;
+    let loggedOutCount = 0;
 
     const moduleCounts = {
       events: 0,
@@ -1494,69 +1769,122 @@ async function handleRequest(req, res) {
     };
     const channelStatsMap = new Map();
 
-    const usersList = userRecords
-      .map((u) => {
-        const s = u.session || {};
-        const chCount = (u.chats || []).length || s.connectedChannelsCount || 0;
-        const msgCount = s.scannedMessagesCount || 0;
-        const ins = Array.isArray(u.insights) ? u.insights : [];
-        const uAt = u.updatedAt || u.createdAt || now;
-        const isOnline = userClientsMap.has(u.userKey);
-        if (now - uAt <= 86400 * 1000) active24hUsers++;
+    // Active db.users ichidagi kanallar va e'lonlar statistikasini yig'amiz (telegramId bo'yicha deduplikatsiya qilib)
+    const activeByCanon = new Map();
+    const countedInsightUsers = new Set();
+    for (const u of userRecords) {
+      const s = u.session || {};
+      const cKey = resolveCanonicalRegistryKey(workingDb, {
+        telegramId: s.telegramId || '',
+        phoneNumber: s.phoneNumber || '',
+        userKey: u.userKey,
+      });
+      if (cKey && !activeByCanon.has(cKey)) {
+        activeByCanon.set(cKey, u);
+      }
+      if (!cKey || countedInsightUsers.has(cKey)) continue;
+      countedInsightUsers.add(cKey);
+
+      const ins = Array.isArray(u.insights) ? u.insights : [];
+      totalInsightsFound += ins.length;
+      const em = u.enabledModules || {
+        events: true,
+        conferences: true,
+        volunteering: true,
+        scholarships: true,
+        competitions: true,
+      };
+      for (const k of Object.keys(moduleEnabledByUsers)) {
+        if (em[k]) moduleEnabledByUsers[k]++;
+      }
+      for (const item of ins) {
+        if (item?.moduleId && moduleCounts[item.moduleId] !== undefined) {
+          moduleCounts[item.moduleId]++;
+        }
+        const h = item?.channelHandle || 'canal';
+        const prevCh = channelStatsMap.get(h) || {
+          handle: h,
+          title: item?.channelTitle || h,
+          count: 0,
+        };
+        prevCh.count++;
+        channelStatsMap.set(h, prevCh);
+      }
+    }
+
+    const usersList = Object.values(workingDb.userRegistry || {})
+      .map((reg) => {
+        const tgId = String(reg.telegramId || '').trim();
+        const bv = tgId ? db.botVisitors?.[tgId] : null;
+        const activeRec = activeByCanon.get(reg.canonicalId) || null;
+        const s = activeRec?.session || {};
+
+        const userKeys = Array.isArray(reg.userKeys) ? reg.userKeys : [];
+        const isOnline =
+          userKeys.some((k) => onlineKeys.has(k)) ||
+          (tgId && onlineKeys.has(`tg_${tgId}`)) ||
+          (activeRec?.sessionString && onlineTokens.has(activeRec.sessionString));
+
+        const chCount = (activeRec?.chats || []).length || s.connectedChannelsCount || reg.channelsCount || 0;
+        const fldCount = (activeRec?.folders || []).length || reg.foldersCount || 0;
+        const insCount = Array.isArray(activeRec?.insights) ? activeRec.insights.length : reg.insightsCount || 0;
+        const msgCount = Math.max(Number(s.scannedMessagesCount || 0), Number(reg.totalMessagesRead || 0));
+        const scansCount = Math.max(Number(activeRec?.scansCount || 0), Number(reg.totalScans || 0), insCount > 0 ? 1 : 0);
+        const lastScanMs = activeRec?.lastScanElapsedMs || reg.lastScanMs || 0;
+        const firstSeenAt = Math.min(reg.firstSeenAt || now, bv?.firstSeenAt || now, activeRec?.createdAt || now);
+        const lastSeenAt = Math.max(reg.lastSeenAt || 0, bv?.lastSeenAt || 0, activeRec?.updatedAt || 0);
+        const hasBot = Boolean(reg.hasUsedBot || bv);
+        const hasMiniApp = Boolean(reg.hasUsedMiniApp || activeRec);
+        const botStartsCount = Math.max(Number(reg.botStartsCount || 0), Number(bv?.startsCount || 0));
+        const authStatus = activeRec ? 'connected' : reg.authStatus || (hasBot ? 'bot_only' : 'logged_out');
+        const sourceLabel = hasBot && hasMiniApp ? 'Bot + Mini App' : hasMiniApp ? 'Mini App' : 'Faqat Bot';
+
+        if (isOnline) onlineSessionsCount++;
+        if (authStatus === 'connected') connectedActiveCount++;
+        else if (authStatus === 'logged_out' || authStatus === 'session_expired') loggedOutCount++;
+        if (hasMiniApp) miniAppUsersCount++;
+        if (hasBot && !hasMiniApp) botOnlyUsersCount++;
+        if (now - lastSeenAt <= 86400 * 1000) active24hUsers++;
+        if (now - lastSeenAt <= 7 * 86400 * 1000) active7dUsers++;
 
         totalChannels += chCount;
         totalMessagesScanned += msgCount;
-        totalInsightsFound += ins.length;
-        totalScansRun += u.scansCount || (ins.length > 0 ? 1 : 0);
-
-        if (u.lastScanElapsedMs && u.lastScanElapsedMs > 0) {
-          scanSpeedSum += u.lastScanElapsedMs;
+        totalScansRun += scansCount;
+        if (lastScanMs > 0) {
+          scanSpeedSum += lastScanMs;
           scanSpeedCount++;
         }
 
-        const em = u.enabledModules || {
-          events: true,
-          conferences: true,
-          volunteering: true,
-          scholarships: true,
-          competitions: true,
-        };
-        for (const k of Object.keys(moduleEnabledByUsers)) {
-          if (em[k]) moduleEnabledByUsers[k]++;
-        }
-
-        for (const item of ins) {
-          if (item?.moduleId && moduleCounts[item.moduleId] !== undefined) {
-            moduleCounts[item.moduleId]++;
-          }
-          const h = item?.channelHandle || 'canal';
-          const prevCh = channelStatsMap.get(h) || {
-            handle: h,
-            title: item?.channelTitle || h,
-            count: 0,
-          };
-          prevCh.count++;
-          channelStatsMap.set(h, prevCh);
-        }
-
         return {
-          userKey: u.userKey,
-          telegramId: s.telegramId || String(u.userKey || '').replace(/^tg_/, ''),
-          firstName: s.firstName || 'Foydalanuvchi',
-          username: s.username || '',
-          phoneNumber: s.phoneNumber || '',
+          canonicalId: reg.canonicalId,
+          userKey: activeRec?.userKey || userKeys[0] || reg.canonicalId,
+          telegramId: tgId,
+          firstName: isMeaningfulName(s.firstName) ? s.firstName : isMeaningfulName(bv?.firstName) ? bv.firstName : reg.firstName || 'Foydalanuvchi',
+          username: s.username || reg.username || bv?.username || '',
+          phoneNumber: s.phoneNumber || reg.phoneNumber || '',
+          authStatus,
+          sourceLabel,
+          hasUsedBot: hasBot,
+          hasUsedMiniApp: hasMiniApp,
           channelsCount: chCount,
-          foldersCount: (u.folders || []).length,
+          foldersCount: fldCount,
           messagesRead: msgCount,
-          insightsCount: ins.length,
-          scansCount: u.scansCount || 1,
-          lastScanMs: u.lastScanElapsedMs || 0,
-          updatedAt: uAt,
-          isOnline,
-          isAdmin: checkIsAdminRecord(u.userKey, u),
+          insightsCount: insCount,
+          scansCount,
+          botStartsCount,
+          savedRemindersCount: Array.isArray(activeRec?.savedReminders) ? activeRec.savedReminders.length : Number(reg.savedRemindersCount || 0),
+          lastScanMs,
+          firstSeenAt,
+          updatedAt: lastSeenAt,
+          isOnline: Boolean(isOnline),
+          isAdmin: Boolean(reg.isAdmin || tgId === ADMIN_TELEGRAM_ID),
         };
       })
-      .sort((a, b) => b.updatedAt - a.updatedAt);
+      .sort((a, b) => Number(b.isOnline) - Number(a.isOnline) || b.updatedAt - a.updatedAt);
+
+    const allTimeScans = Math.max(Number(db.allTimeTotals?.scans || 0), totalScansRun);
+    const allTimeMessages = Math.max(Number(db.allTimeTotals?.messagesRead || 0), totalMessagesScanned);
+    const allTimeInsights = Math.max(Number(db.allTimeTotals?.insightsFound || 0), totalInsightsFound);
 
     // 7-day activity series for visual SVG chart
     const dailySeries = [];
@@ -1577,18 +1905,18 @@ async function handleRequest(req, res) {
           : isToday
           ? active24hUsers
           : 0,
-        scans: rec.scans || (isToday ? totalScansRun : 0),
-        messagesRead: rec.messagesRead || (isToday ? totalMessagesScanned : 0),
-        insightsFound: rec.insightsFound || (isToday ? totalInsightsFound : 0),
+        scans: rec.scans || (isToday ? allTimeScans : 0),
+        messagesRead: rec.messagesRead || (isToday ? allTimeMessages : 0),
+        insightsFound: rec.insightsFound || (isToday ? allTimeInsights : 0),
       });
     }
 
     const MODULE_LABELS = {
-      events: 'Tadbirlar va Musobaqalar',
-      conferences: 'Ilmiy Anjuman va Maqolalar',
+      events: 'Tadbirlar',
+      conferences: 'Ilmiy & Maqola',
       volunteering: 'Volontyorlik',
       scholarships: 'Stipendiya & Exchange',
-      competitions: 'Tanlovlar',
+      competitions: 'Musobaqa & Tanlov',
     };
     const moduleBreakdown = Object.keys(MODULE_LABELS).map((id) => {
       const cnt = moduleCounts[id] || 0;
@@ -1619,14 +1947,19 @@ async function handleRequest(req, res) {
         adminId: ADMIN_TELEGRAM_ID,
         generatedAt: now,
         kpis: {
-          totalConnectedUsers: userRecords.length,
-          onlineSessionsCount: userClientsMap.size,
-          active24hUsers: Math.max(active24hUsers, userClientsMap.size),
-          botVisitorsCount: Math.max(botVisitorRecords.length, userRecords.length),
+          totalAllTimeUsers: usersList.length,
+          totalConnectedUsers: connectedActiveCount,
+          onlineSessionsCount,
+          miniAppUsersCount,
+          botOnlyUsersCount,
+          loggedOutCount,
+          active24hUsers: Math.max(active24hUsers, onlineSessionsCount),
+          active7dUsers: Math.max(active7dUsers, active24hUsers),
+          botVisitorsCount: Math.max(botVisitorRecords.length, usersList.filter((u) => u.hasUsedBot).length),
           totalChannels,
-          totalMessagesScanned,
-          totalInsightsFound,
-          totalScansRun,
+          totalMessagesScanned: allTimeMessages,
+          totalInsightsFound: allTimeInsights,
+          totalScansRun: allTimeScans,
           avgScanSpeedMs: scanSpeedCount > 0 ? Math.round(scanSpeedSum / scanSpeedCount) : 950,
           serverUptimeSec: Math.round((now - SERVER_STARTED_AT) / 1000),
           memoryMb: memMb,
@@ -1997,6 +2330,15 @@ async function handleRequest(req, res) {
       await client.connect();
       const result = await client.sendCode({ apiId, apiHash }, cleanPhone);
       clientMap.set(pendingKey, { client, phoneCodeHash: result.phoneCodeHash });
+      const dbCode = loadAllUsersDb();
+      upsertUserRegistry(dbCode, {
+        userKey,
+        phoneNumber: cleanPhone,
+        hasUsedMiniApp: true,
+        authStatus: 'code_sent',
+        lastSeenAt: Date.now(),
+      });
+      saveAllUsersDb(dbCode);
       console.log(`✅ [MTProto | ${userKey}] ${cleanPhone} ga kod yuborildi!`);
       res.writeHead(200, { 'Content-Type': 'application/json' });
       return res.end(
@@ -2201,34 +2543,70 @@ const SIGNALS = {
   },
 };
 
-// Shovqin: bular akademik e'lon emas. Kuchli signal 6+ bo'lmasa rad etiladi.
-const NEGATIVE = [rx('\\bkonsert'), rx('\\bkontsert'), rx('\\bconcert'), rx('\\bkino\\b'), rx('chegirma'), rx('\\baksiya\\b'), rx('sotiladi'), rx('\\bvakansiya'), rx(`ish o${AP}rni`), rx('promokod'), rx('#reklama'), rx('kursga yoziling'), rx('pullik kurs'), rx('giveaway'), rx('ijaraga'), rx('sotuvda')];
+// "Yopildi" / "O'tib ketdi" / "Yangilik" turidagi inkor: bunday e'lonlar chiqmaydi
+const NEGATIVE = [
+  rx('\\bkonsert'), rx('\\bkontsert'), rx('\\bconcert'), rx('\\bkino\\b'),
+  rx('chegirma'), rx('\\baksiya\\b'), rx('sotiladi'), rx('\\bvakansiya'),
+  rx(`ish o${AP}rni`), rx('promokod'), rx('#reklama'), rx('kursga yoziling'),
+  rx('pullik kurs'), rx('giveaway'), rx('ijaraga'), rx('sotuvda'),
+  rx('ob-havo'), rx('havo qisman'), rx('harorat\\s*[+\\-]'),
+  rx('minnatdorlik bildirdi'), rx('lavozimiga tanlov'), rx('operatori lavozimiga'),
+  rx('stajyor lavozimiga'), rx('rasmiy sahifalari\\s*:')
+];
 const ACTION = rx(`muddat|deadline|ro${AP}yxatdan|qabul|ariza|topshir|registrat|https?://|t\\.me/`);
-// "Yopildi" turidagi inkor: bunday e'lonlar chiqmaydi
-const CLOSED = [rx('\\byopildi'), rx('yakunlandi'), rx('\\btugadi'), rx('tugallandi'), rx(`qabul (to${AP}xtatildi|yopildi|tugadi)`), rx('muddati (tugadi|o.tdi)'), rx(`bo${AP}lib o${AP}tdi`), rx(`o${AP}tkazildi`), rx('\\bclosed\\b'), rx('registration (is )?closed'), rx('g.oliblar e.lon qilindi'), rx('tabriklaymiz'), rx('taqdirlandi'), rx('g.olib bo.ldi'), rx('sovrindori bo.ldi'), rx('fotolavha'), rx('yakuniga yetdi'), rx('natijalari e.lon')];
-const PRIORITY = ['competitions', 'scholarships', 'volunteering', 'conferences', 'events'];
+const CLOSED = [
+  rx('\\byopildi'), rx('yakunlandi'), rx('\\btugadi'), rx('tugallandi'),
+  rx(`qabul (to${AP}xtatildi|yopildi|tugadi)`), rx('muddati (tugadi|o.tdi)'),
+  rx(`bo${AP}lib o${AP}t(di|gan)`), rx(`o${AP}tkazildi`), rx('tashkil etildi'),
+  rx(`bag${AP}ishlandi`), rx('tahlil qilindi'), rx('tashrif buyurdi'),
+  rx(`yo${AP}llanma oldi`), rx('natija qayd etib'), rx('natijalariga ko.ra'),
+  rx('taassurotlarga boy'), rx(`ta${AP}surotlarga boy`), rx('keldingizmi'),
+  rx('yutuqlari!?$'), rx('\\bclosed\\b'), rx('registration (is )?closed'),
+  rx('g.oliblar e.lon qilindi'), rx('tabriklaymiz'), rx('taqdirlandi'),
+  rx('g.olib bo.ldi'), rx('sovrindori bo.ldi'), rx('fotolavha'),
+  rx('yakuniga yetdi'), rx('natijalari e.lon')
+];
+const PRIORITY = ['scholarships', 'volunteering', 'competitions', 'conferences', 'events'];
 const BOILERPLATE_FOOTER_RE = /^(?:👉|📢|🔗|📲|\s)*(?:@\w+|https?:\/\/t\.me\/\w+|kanal(?:imiz)?ga obuna|bizning ijtimoiy|rasmiy sahifa|telegram\s*\|\s*instagram)/i;
+const GENERIC_HEADER_RE = /^(?:e['‘’`ʻʼ]?lon|diqqat|eslatma|e['‘’`ʻʼ]?tirof|etirof|demak|yangilik)[!.,:\s]*$|^[0-9\uFE0F\u20E3\s]+$/iu;
+
+function normalizeUzbekTextForClassifier(raw) {
+  return String(raw || '')
+    .normalize('NFKC')
+    .replace(/[öɵŏø]/gi, "o'")
+    .replace(/[şš]/gi, 'sh')
+    .replace(/[çč]/gi, 'ch')
+    .replace(/[ğģ]/gi, "g'")
+    .replace(/[ḩḥ]/gi, 'h')
+    .replace(/ı/g, 'i')
+    .replace(/[‘’`ʻʼ]/g, "'");
+}
 
 const UZ_MONTHS = { yanvar: 0, fevral: 1, mart: 2, aprel: 3, may: 4, iyun: 5, iyul: 6, avgust: 7, sentabr: 8, sentyabr: 8, oktabr: 9, oktyabr: 9, noyabr: 10, dekabr: 11 };
 const MONTH_RE = Object.keys(UZ_MONTHS).join('|');
 
 function findFutureDate(text) {
+  const cleanText = normalizeUzbekTextForClassifier(text);
   const now = new Date();
   const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
   const found = [];
   const re1 = new RegExp(`\\b(\\d{1,2})\\s*[-–.]?\\s*(${MONTH_RE})(?:\\s*,?\\s*(20\\d{2}))?`, 'gi');
   let m;
-  while ((m = re1.exec(text))) {
+  while ((m = re1.exec(cleanText))) {
     const day = Number(m[1]);
     if (day < 1 || day > 31) continue;
     const mi = UZ_MONTHS[m[2].toLowerCase()];
     const y = m[3] ? Number(m[3]) : today.getFullYear();
     let dt = new Date(y, mi, day);
-    if (!m[3] && dt < new Date(today.getTime() - 30 * 86400000)) dt = new Date(y + 1, mi, day);
+    // Faqat noyabr-dekabr oyida kelgusi yilning yanvar-aprel oylari yil almashadi;
+    // o'tib ketgan sentabr-oktabr sanalari 2027 ga aylanib ketmasligi shart!
+    if (!m[3] && dt < today && today.getMonth() >= 10 && mi <= 3) {
+      dt = new Date(y + 1, mi, day);
+    }
     found.push({ label: m[0].trim(), dt });
   }
   const re2 = /\b(\d{1,2})[./](\d{1,2})[./](20\d{2})\b/g;
-  while ((m = re2.exec(text))) {
+  while ((m = re2.exec(cleanText))) {
     const dt = new Date(Number(m[3]), Number(m[2]) - 1, Number(m[1]));
     if (!Number.isNaN(dt.getTime())) found.push({ label: m[0], dt });
   }
@@ -2243,8 +2621,8 @@ function classifyPost(text, handle, channelTitle, messageId, enabled, forcedModu
   if (clean.length < (forcedModule ? 25 : 60)) return null;
 
   const rawLines = clean.split('\n').map((l) => l.trim()).filter(Boolean);
-  const meaningfulLines = rawLines.filter((l) => !BOILERPLATE_FOOTER_RE.test(l));
-  const scoringText = (meaningfulLines.length > 0 ? meaningfulLines : rawLines).join('\n');
+  const meaningfulLines = rawLines.filter((l) => !BOILERPLATE_FOOTER_RE.test(normalizeUzbekTextForClassifier(l)));
+  const scoringText = normalizeUzbekTextForClassifier((meaningfulLines.length > 0 ? meaningfulLines : rawLines).join('\n'));
   const lower = scoringText.toLowerCase();
 
   let best = forcedModule || null;
@@ -2263,6 +2641,7 @@ function classifyPost(text, handle, channelTitle, messageId, enabled, forcedModu
     }
     if (!best) return null;
     if (NEGATIVE.some((n) => n.test(lower)) && bestScore < 6) return null;
+    if (/ob-havo|harorat\s*[+\-]|donald tramp|rasmiy sahifalari\s*:|lavozimiga tanlov/i.test(lower)) return null;
   }
 
   const d = findFutureDate(clean);
@@ -2275,10 +2654,16 @@ function classifyPost(text, handle, channelTitle, messageId, enabled, forcedModu
 
   const lines = meaningfulLines.length > 0 ? meaningfulLines : rawLines;
   const cleanLine = (s) => s.replace(/^[^\p{L}\p{N}«"“]+/u, '').replace(/#\S+/g, '').replace(/https?:\/\/\S+/g, '').trim();
-  const title = cleanLine(lines[0] || '').slice(0, 110) || 'E’lon';
-  const insight = lines.slice(1).map(cleanLine).filter(Boolean).join(' ').slice(0, 130);
+  const cleanedLines = lines.map(cleanLine).filter(Boolean);
+  let titleIdx = 0;
+  if (cleanedLines.length > 1 && GENERIC_HEADER_RE.test(normalizeUzbekTextForClassifier(cleanedLines[0]))) {
+    titleIdx = 1;
+  }
+  const title = (cleanedLines[titleIdx] || cleanedLines[0] || 'E’lon').slice(0, 110);
+  const insightLines = cleanedLines.filter((_, idx) => idx !== titleIdx);
+  const insight = insightLines.join(' ').slice(0, 130);
   const url = (clean.match(/https?:\/\/\S+/) || [])[0] || '';
-  const pick = (re) => ((clean.match(re) || [])[1] || '').trim();
+  const pick = (re) => ((scoringText.match(re) || clean.match(re) || [])[1] || '').trim();
   const organizer = pick(/(?:Tashkilotchi|Muassasa|OTM)\s*[:\-–]\s*([^\n]+)/i) || channelTitle;
 
   const base = {
@@ -2317,7 +2702,7 @@ function classifyPost(text, handle, channelTitle, messageId, enabled, forcedModu
         ? 'Zakovat'
         : /debat|munozara/i.test(lower)
         ? 'Debate'
-        : /seminar|webinar|vebinar|master|trening|workshop/i.test(lower)
+        : /seminar|webinar|vebinar|master|trening|workshop|pitch day/i.test(lower)
         ? 'Seminar'
         : 'Tadbir',
       dateFormatted: d.label,
@@ -2338,12 +2723,12 @@ function classifyPost(text, handle, channelTitle, messageId, enabled, forcedModu
       ...base,
       programType: /exchange|almashinuv/i.test(lower) ? 'Exchange' : /grant|fellowship/i.test(lower) ? 'Grant' : 'Stipendiya',
       country: pick(/(?:Davlat|Mamlakat)\s*[:\-–]\s*([^\n]+)/i),
-      stipendAmount: pick(/(?:Stipendiya|Grant)\s*[:\-–]\s*([^\n]+)/i) || (/fully funded|to['‘’ʻ]?liq qoplan/i.test(lower) ? 'To‘liq qoplanadi' : ''),
+      stipendAmount: pick(/(?:Stipendiya|Grant)\s*[:\-–]\s*([^\n]+)/i) || (/fully funded|to['‘’ʻ]?liq qoplan|to['‘’ʻ]?liq moliyalashtiril/i.test(lower) ? 'To‘liq qoplanadi' : ''),
       requirements: pick(/(?:Talablar)\s*[:\-–]\s*([^\n]+)/i),
     };
   }
   const isHack = /hackathon|xakaton|hakaton|ideathon|datathon/i.test(lower);
-  const isOlymp = /olimpiada|olympiad/i.test(lower);
+  const isOlymp = /olimpiada|olympiad|\bicpc\b/i.test(lower);
   const stage = /respublika|xalqaro|final/i.test(lower)
     ? 'Respublika bosqichi'
     : /universitet|fakultet|otm|institut|kafedra/i.test(lower)
@@ -2579,6 +2964,7 @@ async function fetchFolderData(client, forceRefresh = false, userKey = 'default'
       username: d.username,
       isChannel: d.isChannel,
       chatsCount: 1,
+      folders: folders.filter((f) => f.entityIds.includes(d.id)).map((f) => f.id),
     })),
   };
   if (allDialogs.length > 0) {
