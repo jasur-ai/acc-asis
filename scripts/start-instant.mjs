@@ -1123,7 +1123,7 @@ async function sendFullWelcomeWithPhoto(tgBase, chatId, safeName, replyMarkup) {
     `• <b>Ilmiy Anjuman va Maqolalar</b> (Jurnal, Tezis, Oylik ro‘yxat)`,
     `• <b>Volontyorlik, Stipendiyalar va Tanlovlar</b>`,
     ``,
-    `Hisobni ulash uchun Telegramingizda <b>2FA parol</b> yoqilgan bo‘lishi shart.`,
+    `<b>Xavfsizlik:</b> SMS kod va 2FA parolingiz hech kimga (hatto muallifga ham) ko‘rinmaydi va hisobingiz begonaga ulanmaydi.`,
   ].join('\n');
 
   let sentPhotoOk = false;
@@ -1334,6 +1334,17 @@ async function deliverAdminContactReply(tgBase, { threadId = '', text = '' } = {
   };
 }
 
+function buildSecurityGuaranteeText() {
+  return [
+    `<b>Xavfsizlik va Maxfiylik Kafolati</b>`,
+    ``,
+    `• <b>Parol va kod ko‘rinmaydi:</b> SMS kod hamda 2FA parolingiz muallifga ham, serverga ham ko‘rinmaydi va hech qayerga saqlanmaydi — Telegram rasmiy MTProto SRP kriptografik protokoli orqali to‘g‘ridan-to‘g‘ri tasdiqlanadi.`,
+    `• <b>Hisob begonaga ulanmaydi:</b> Sessiyangiz faqat o‘z qurilmangiz va Telegram ID’ngizga izolyatsiya qilinadi, boshqa foydalanuvchi yoki uchinchi shaxsga hech qachon ochilmaydi.`,
+    `• <b>Faqat o‘qish (Read-Only):</b> Agent shaxsiy yozishmalaringizga kirmaydi va nomingizdan xabar yubormaydi — faqat siz tanlagan kanallardagi e’lonlarni saralaydi.`,
+    `• <b>To‘liq nazorat:</b> Istalgan payt <b>Profil -&gt; Chiqish</b> yoki Telegram <b>Sozlamalar -&gt; Qurilmalar (Devices)</b> bo‘limidan sessiyani bir tugma bilan uzishingiz mumkin.`,
+  ].join('\n');
+}
+
 function buildStartGuideText(safeName) {
   return [
     `<b>acc.asis — Foydalanish Qo‘llanmasi</b>`,
@@ -1348,6 +1359,11 @@ function buildStartGuideText(safeName) {
     `   • 2FA parol: <code>123456789</code>`,
     `4. <b>Profil</b>dan kerakli papka/kanallar va yo‘nalishlarni sozlang.`,
     `5. Muhim e’lonlarda <b>Eslatma</b>ni bosing — barchasi <b>Kalendar</b>da saqlanadi.`,
+    ``,
+    `<b>Xavfsizlik kafolati:</b>`,
+    `• SMS kod va 2FA parolingiz hech kimga (hatto muallifga ham) ko‘rinmaydi va saqlanmaydi.`,
+    `• Hisobingiz boshqa hech kimga ulanmaydi — sessiya faqat o‘zingizga izolyatsiya qilinadi.`,
+    `• Agent shaxsiy chatlarga kirmaydi va xabar yubormaydi; istalgan payt <b>Profil -&gt; Chiqish</b> orqali uzish mumkin.`,
   ].join('\n');
 }
 
@@ -1362,6 +1378,9 @@ async function handleBotUpdate(tgBase, upd) {
       ],
       [
         { text: '5 ta Yo‘nalish', callback_data: 'show_modules' },
+        { text: 'Xavfsizlik kafolati', callback_data: 'show_security' },
+      ],
+      [
         { text: 'Muallif bilan aloqa', callback_data: 'start_contact' },
       ],
     ],
@@ -1460,7 +1479,7 @@ async function handleBotUpdate(tgBase, upd) {
     if (cmd === '/security' || cmd === '/2fa') {
       await tgApiCall(tgBase, 'sendMessage', {
         chat_id: chatId,
-        text: `<b>Majburiy 2FA Xavfsizlik Standarti</b>\n\n• <b>acc.asis</b> rasmiy Telegram MTProto orqali ishlaydi.\n• Hisobingizda <b>2-bosqichli tekshiruv (2FA Cloud Password)</b> yoqilgan bo‘lishi shart.`,
+        text: buildSecurityGuaranteeText(),
         parse_mode: 'HTML',
         reply_markup: {
           inline_keyboard: [
@@ -1662,7 +1681,7 @@ async function handleBotUpdate(tgBase, upd) {
     } else if (chatId && cq.data === 'show_security') {
       await tgApiCall(tgBase, 'sendMessage', {
         chat_id: chatId,
-        text: `<b>Majburiy 2FA Xavfsizlik Standarti</b>\n\n• <b>acc.asis</b> rasmiy Telegram MTProto orqali ishlaydi.\n• Hisobingizda <b>2-bosqichli tekshiruv (2FA Cloud Password)</b> yoqilgan bo‘lishi shart.`,
+        text: buildSecurityGuaranteeText(),
         parse_mode: 'HTML',
         reply_markup: {
           inline_keyboard: [
