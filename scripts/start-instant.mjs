@@ -1196,7 +1196,7 @@ function escapeTgHtml(str) {
 
 async function saveAndForwardContactMessage(
   tgBase,
-  { userKey = '', telegramId = '', firstName = '', username = '', phoneNumber = '', text = '', source = 'Mini App' } = {}
+  { userKey = '', telegramId = '', firstName = '', username = '', phoneNumber = '', text = '', source = 'Mini App', skipTelegramForward = false } = {}
 ) {
   const cleanText = String(text || '').trim().slice(0, 1500);
   if (!cleanText) return null;
@@ -1222,7 +1222,7 @@ async function saveAndForwardContactMessage(
   const resolvedName = String(firstName || prev.firstName || db.users?.[userKey]?.session?.firstName || 'Foydalanuvchi').trim();
   const resolvedUsername = String(username || prev.username || db.users?.[userKey]?.session?.username || '').replace(/^@/, '').trim();
 
-  const updatedMessages = [...(Array.isArray(prev.messages) ? prev.messages : []), msgObj].slice(-80);
+  const updatedMessages = [...(Array.isArray(prev.messages) ? prev.messages : []), msgObj].slice(-500);
   db.contactThreads[threadId] = {
     threadId,
     userKey: userKey || prev.userKey || threadId,
@@ -1235,6 +1235,15 @@ async function saveAndForwardContactMessage(
     messages: updatedMessages,
   };
   saveAllUsersDb(db);
+
+  if (skipTelegramForward) {
+    return {
+      threadId,
+      message: msgObj,
+      thread: db.contactThreads[threadId],
+      deliveredToTelegram: false,
+    };
+  }
 
   const metaParts = [];
   if (resolvedUsername) metaParts.push(`@${escapeTgHtml(resolvedUsername)}`);
@@ -1310,7 +1319,7 @@ async function deliverAdminContactReply(tgBase, { threadId = '', text = '' } = {
     ...prev,
     unreadForAdmin: 0,
     updatedAt: now,
-    messages: [...(Array.isArray(prev.messages) ? prev.messages : []), replyObj].slice(-80),
+    messages: [...(Array.isArray(prev.messages) ? prev.messages : []), replyObj].slice(-500),
   };
   saveAllUsersDb(db);
 
@@ -3023,8 +3032,9 @@ async function handleRequest(req, res) {
       const threads = Object.values(db.contactThreads || {})
         .filter((t) => t && Array.isArray(t.messages) && t.messages.length > 0)
         .sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0));
+      const unreadCount = threads.reduce((acc, t) => acc + Number(t.unreadForAdmin || 0), 0);
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      return res.end(JSON.stringify({ ok: true, isAdmin: true, threads }));
+      return res.end(JSON.stringify({ ok: true, isAdmin: true, totalThreads: threads.length, unreadCount, threads }));
     }
 
     const tgId = String(callerRecord?.session?.telegramId || (headerUserKey.startsWith('tg_') ? headerUserKey.slice(3) : ''))
@@ -3060,7 +3070,8 @@ async function handleRequest(req, res) {
       username: body?.username || saved?.session?.username || '',
       phoneNumber: body?.phoneNumber || saved?.session?.phoneNumber || '',
       text,
-      source: 'Mini App',
+      source: body?.source === 'Bot' ? 'Bot' : 'Mini App',
+      skipTelegramForward: Boolean(body?.skipTelegramForward),
     });
     res.writeHead(200, { 'Content-Type': 'application/json' });
     return res.end(
