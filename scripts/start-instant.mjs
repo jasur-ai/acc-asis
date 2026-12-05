@@ -30,7 +30,7 @@ if (fs.existsSync(envPath)) {
 function eqIdx(s) { return s.indexOf('=') + 1; }
 function trimmedVal(s, eq) { return s.slice(eq + 1).trim(); }
 
-const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || '9255052797:AAGxcxThaNc7NZqPZh0OD79rZL-Ibi8clrs';
+const BOT_TOKEN = String(process.env.TELEGRAM_BOT_TOKEN || '').trim();
 const ADMIN_TELEGRAM_ID = '8004724563';
 const SERVER_STARTED_AT = Date.now();
 const PUBLIC_MINI_APP_URL =
@@ -1708,6 +1708,10 @@ async function handleBotUpdate(tgBase, upd) {
 }
 
 async function pollTelegramBot() {
+  if (!BOT_TOKEN) {
+    console.error('⚠️ TELEGRAM_BOT_TOKEN .env / Environment Variables ichida topilmadi. Bot polling ishga tushirilmadi.');
+    return;
+  }
   const tgBase = `https://api.telegram.org/bot${BOT_TOKEN}`;
   try {
     await tgApiCall(tgBase, 'deleteWebhook', { drop_pending_updates: false }, 6000);
