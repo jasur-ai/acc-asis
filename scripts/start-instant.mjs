@@ -12,6 +12,7 @@
 import http from 'http';
 import fs from 'fs';
 import path from 'path';
+import crypto from 'crypto';
 
 // 1. Load .env
 const envPath = path.resolve(process.cwd(), '.env');
@@ -101,12 +102,163 @@ function loadAllUsersDb() {
   }
 }
 
+let r2SyncTimer = null;
+let r2SyncInFlight = false;
+let r2SyncPendingJson = '';
+
+function getR2Config() {
+  const endpoint = String(process.env.CF_R2_ENDPOINT || '').replace(/\/+$/, '').trim();
+  const bucket = String(process.env.CF_R2_BUCKET || '').trim();
+  const accessKeyId = String(process.env.CF_R2_ACCESS_KEY_ID || '').trim();
+  const secretAccessKey = String(process.env.CF_R2_SECRET_ACCESS_KEY || '').trim();
+  const provider = String(process.env.DB_PROVIDER || '').toLowerCase().trim();
+  const enabled = Boolean(endpoint && bucket && accessKeyId && secretAccessKey && (provider === '' || provider === 'r2'));
+  return { enabled, endpoint, bucket, accessKeyId, secretAccessKey };
+}
+
+function hmacSha256(key, data) {
+  return crypto.createHmac('sha256', key).update(data, 'utf8').digest();
+}
+
+async function r2SignedRequest(method, objectKey, bodyBuf = null) {
+  const cfg = getR2Config();
+  if (!cfg.enabled) return null;
+  const u = new URL(cfg.endpoint);
+  const host = u.host;
+  const cleanKey = String(objectKey || '').replace(/^\/+/, '');
+  const canonicalUri = `/${cfg.bucket}/${cleanKey}`;
+  const amzDate = new Date().toISOString().replace(/[:-]|\.\d{3}/g, '');
+  const dateStamp = amzDate.slice(0, 8);
+  const region = 'auto';
+  const service = 's3';
+  const payloadHash = crypto.createHash('sha256').update(bodyBuf || Buffer.alloc(0)).digest('hex');
+
+  const canonicalHeaders = `host:${host}\nx-amz-content-sha256:${payloadHash}\nx-amz-date:${amzDate}\n`;
+  const signedHeaders = 'host;x-amz-content-sha256;x-amz-date';
+  const canonicalRequest = `${method}\n${canonicalUri}\n\n${canonicalHeaders}\n${signedHeaders}\n${payloadHash}`;
+  const credentialScope = `${dateStamp}/${region}/${service}/aws4_request`;
+  const canonicalRequestHash = crypto.createHash('sha256').update(canonicalRequest, 'utf8').digest('hex');
+  const stringToSign = `AWS4-HMAC-SHA256\n${amzDate}\n${credentialScope}\n${canonicalRequestHash}`;
+
+  const kDate = hmacSha256(`AWS4${cfg.secretAccessKey}`, dateStamp);
+  const kRegion = hmacSha256(kDate, region);
+  const kService = hmacSha256(kRegion, service);
+  const kSigning = hmacSha256(kService, 'aws4_request');
+  const signature = crypto.createHmac('sha256', kSigning).update(stringToSign, 'utf8').digest('hex');
+
+  const headers = {
+    'x-amz-date': amzDate,
+    'x-amz-content-sha256': payloadHash,
+    Authorization: `AWS4-HMAC-SHA256 Credential=${cfg.accessKeyId}/${credentialScope}, SignedHeaders=${signedHeaders}, Signature=${signature}`,
+  };
+  if (bodyBuf) {
+    headers['Content-Type'] = 'application/json';
+  }
+
+  return fetch(`${cfg.endpoint}${canonicalUri}`, {
+    method,
+    headers,
+    body: bodyBuf || undefined,
+    signal: AbortSignal.timeout(10000),
+  });
+}
+
+function mergeDbObjectsByTimestamp(remoteMap, localMap, tsFields = ['updatedAt', 'lastSeenAt']) {
+  const out = { ...(remoteMap && typeof remoteMap === 'object' ? remoteMap : {}) };
+  for (const [k, loc] of Object.entries(localMap && typeof localMap === 'object' ? localMap : {})) {
+    const rem = out[k];
+    if (!rem || typeof rem !== 'object') {
+      out[k] = loc;
+      continue;
+    }
+    if (!loc || typeof loc !== 'object') continue;
+    const remTs = Math.max(...tsFields.map((f) => Number(rem[f] || 0)), 0);
+    const locTs = Math.max(...tsFields.map((f) => Number(loc[f] || 0)), 0);
+    if (Array.isArray(rem.messages) || Array.isArray(loc.messages)) {
+      const msgMap = new Map();
+      for (const m of [...(rem.messages || []), ...(loc.messages || [])]) {
+        if (!m || !m.text) continue;
+        const mk = m.id || `${m.from}_${m.ts}_${m.text.slice(0, 24)}`;
+        if (!msgMap.has(mk)) msgMap.set(mk, m);
+      }
+      const mergedMsgs = Array.from(msgMap.values())
+        .sort((a, b) => Number(a.ts || 0) - Number(b.ts || 0))
+        .slice(-500);
+      out[k] = { ...(locTs >= remTs ? { ...rem, ...loc } : { ...loc, ...rem }), messages: mergedMsgs };
+    } else {
+      out[k] = locTs >= remTs ? { ...rem, ...loc } : { ...loc, ...rem };
+    }
+  }
+  return out;
+}
+
+async function flushR2SyncQueue() {
+  if (r2SyncInFlight || !r2SyncPendingJson) return;
+  const payload = r2SyncPendingJson;
+  r2SyncPendingJson = '';
+  r2SyncInFlight = true;
+  try {
+    await r2SignedRequest('PUT', 'acas-users-db.json', Buffer.from(payload, 'utf8'));
+  } catch (e) {
+    console.error('R2 sync note:', e?.message || e);
+  } finally {
+    r2SyncInFlight = false;
+    if (r2SyncPendingJson) setTimeout(flushR2SyncQueue, 300);
+  }
+}
+
+function scheduleR2DbSync(db) {
+  if (!getR2Config().enabled) return;
+  try {
+    const clone = { ...db };
+    delete clone.demoAccount;
+    r2SyncPendingJson = JSON.stringify(clone);
+    clearTimeout(r2SyncTimer);
+    r2SyncTimer = setTimeout(flushR2SyncQueue, 1200);
+  } catch {}
+}
+
+async function hydrateUsersDbFromR2() {
+  if (!getR2Config().enabled) return false;
+  try {
+    const res = await r2SignedRequest('GET', 'acas-users-db.json');
+    if (!res || !res.ok) return false;
+    const remote = await res.json();
+    if (!remote || typeof remote !== 'object') return false;
+    const local = loadAllUsersDb();
+    const merged = {
+      users: mergeDbObjectsByTimestamp(remote.users, local.users, ['updatedAt', 'prefsUpdatedAt', 'createdAt']),
+      botVisitors: mergeDbObjectsByTimestamp(remote.botVisitors, local.botVisitors, ['lastSeenAt', 'firstSeenAt']),
+      userRegistry: mergeDbObjectsByTimestamp(remote.userRegistry, local.userRegistry, ['lastSeenAt', 'firstSeenAt']),
+      dailyActivity: { ...(remote.dailyActivity || {}), ...(local.dailyActivity || {}) },
+      allTimeTotals: {
+        scans: Math.max(Number(remote.allTimeTotals?.scans || 0), Number(local.allTimeTotals?.scans || 0)),
+        messagesRead: Math.max(Number(remote.allTimeTotals?.messagesRead || 0), Number(local.allTimeTotals?.messagesRead || 0)),
+        insightsFound: Math.max(Number(remote.allTimeTotals?.insightsFound || 0), Number(local.allTimeTotals?.insightsFound || 0)),
+      },
+      contactThreads: mergeDbObjectsByTimestamp(remote.contactThreads, local.contactThreads, ['updatedAt']),
+      contactTelegramMap: { ...(remote.contactTelegramMap || {}), ...(local.contactTelegramMap || {}) },
+      botContactPending: { ...(remote.botContactPending || {}), ...(local.botContactPending || {}) },
+      demoAccount: local.demoAccount || remote.demoAccount || null,
+    };
+    fs.writeFileSync(USERS_DB_FILE, JSON.stringify(merged, null, 2), 'utf8');
+    console.log(
+      `☁️  [Cloudflare R2] Baza yuklandi (${Object.keys(merged.users).length} sessiya, ${Object.keys(merged.contactThreads).length} murojaat).`
+    );
+    return true;
+  } catch (e) {
+    console.log('R2 hydrate note:', e?.message || e);
+    return false;
+  }
+}
+
 function saveAllUsersDb(db) {
   try {
     fs.writeFileSync(USERS_DB_FILE, JSON.stringify(db, null, 2), 'utf8');
   } catch (e) {
     console.error('Users DB save error:', e.message);
   }
+  scheduleR2DbSync(db);
 }
 
 // DOIMIY DEMO HISOB (+998 12 345 67 89 | 2FA: 123456789) — Har bir yo'nalishda 3 tadan namuna e'lon bilan!
@@ -1754,6 +1906,7 @@ async function pollTelegramBot() {
     console.error('Agent init xatosi:', e.message);
   }
 
+  let last409WarnAt = 0;
   while (true) {
     try {
       lastBotPollAt = Date.now();
@@ -1766,9 +1919,14 @@ async function pollTelegramBot() {
 
       if (!data.ok) {
         if (data.error_code === 409) {
-          await tgApiCall(tgBase, 'deleteWebhook', { drop_pending_updates: false }, 5000);
+          if (Date.now() - last409WarnAt > 60000) {
+            last409WarnAt = Date.now();
+            console.warn('⚠️ Telegram Bot 409 Conflict: bir vaqtning o‘zida 2 ta nusxa ishlayotgan bo‘lishi mumkin.');
+          }
+          await new Promise((r) => setTimeout(r, 5000));
+          continue;
         }
-        await new Promise((r) => setTimeout(r, 1200));
+        await new Promise((r) => setTimeout(r, 1500));
         continue;
       }
 
@@ -3066,7 +3224,7 @@ async function handleRequest(req, res) {
       res.writeHead(400, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({ ok: false, message: 'Xabar matnini kiriting.' }));
     }
-    const tgBase = `https://api.telegram.org/bot${BOT_TOKEN}`;
+    const tgBase = BOT_TOKEN ? `https://api.telegram.org/bot${BOT_TOKEN}` : '';
     const result = await saveAndForwardContactMessage(tgBase, {
       userKey,
       telegramId: body?.telegramId || saved?.session?.telegramId || '',
@@ -3096,7 +3254,7 @@ async function handleRequest(req, res) {
       res.writeHead(403, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({ ok: false, message: 'Ruxsat rad etildi.' }));
     }
-    const tgBase = `https://api.telegram.org/bot${BOT_TOKEN}`;
+    const tgBase = BOT_TOKEN ? `https://api.telegram.org/bot${BOT_TOKEN}` : '';
     const resReply = await deliverAdminContactReply(tgBase, {
       threadId: body?.threadId,
       text: body?.text,
@@ -3149,6 +3307,10 @@ async function handleRequest(req, res) {
       ...lines,
     ].join('\n');
 
+    if (!BOT_TOKEN) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ ok: false, message: 'Serverda TELEGRAM_BOT_TOKEN sozlanmagan.' }));
+    }
     const tgBase = `https://api.telegram.org/bot${BOT_TOKEN}`;
     const firstUrl = items[0]?.sourceUrl;
     const inlineRows = [];
@@ -3767,9 +3929,14 @@ async function handleRequest(req, res) {
     }
   }
 
-  const uiHtml = fs.readFileSync(path.resolve(process.cwd(), 'public/app.html'), 'utf8');
-  res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-  return res.end(uiHtml);
+  const appHtmlPath = path.resolve(process.cwd(), 'public/app.html');
+  if (fs.existsSync(appHtmlPath)) {
+    const uiHtml = fs.readFileSync(appHtmlPath, 'utf8');
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    return res.end(uiHtml);
+  }
+  res.writeHead(302, { Location: PUBLIC_MINI_APP_URL });
+  return res.end();
 }
 
 // ============================================================================
@@ -4388,6 +4555,7 @@ function publicFolders(fd) {
 
 // Avtomatik tadbir eslatmalari: savatdagi bugungi yoki ertangi tadbirlar uchun Telegramga eslatma yuboradi
 async function checkAndDispatchDueReminders() {
+  if (!BOT_TOKEN) return;
   try {
     const db = loadAllUsersDb();
     const today = todayKey();
@@ -4441,7 +4609,8 @@ async function checkAndDispatchDueReminders() {
 const PORT = Number(process.env.PORT || 4000);
 const server = http.createServer(handleRequest);
 
-server.listen(PORT, '0.0.0.0', () => {
+server.listen(PORT, '0.0.0.0', async () => {
+  await hydrateUsersDbFromR2();
   ensurePermanentDemoSeedInDb();
   console.log(`\n==================================================================`);
   console.log(`  🖥  acc.asis — SERVER ISHGA TUSHDI (8x Parallel Turbo MTProto)`);
