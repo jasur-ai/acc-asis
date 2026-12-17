@@ -65,6 +65,8 @@ function loadAllUsersDb() {
       contactThreads: {},
       contactTelegramMap: {},
       botContactPending: {},
+      botSuggestPending: {},
+      suggestions: [],
     };
   }
   try {
@@ -85,6 +87,8 @@ function loadAllUsersDb() {
       contactThreads: parsed && typeof parsed.contactThreads === 'object' ? parsed.contactThreads : {},
       contactTelegramMap: parsed && typeof parsed.contactTelegramMap === 'object' ? parsed.contactTelegramMap : {},
       botContactPending: parsed && typeof parsed.botContactPending === 'object' ? parsed.botContactPending : {},
+      botSuggestPending: parsed && typeof parsed.botSuggestPending === 'object' ? parsed.botSuggestPending : {},
+      suggestions: Array.isArray(parsed?.suggestions) ? parsed.suggestions : [],
       demoAccount: parsed && typeof parsed.demoAccount === 'object' ? parsed.demoAccount : null,
     };
   } catch {
@@ -97,6 +101,8 @@ function loadAllUsersDb() {
       contactThreads: {},
       contactTelegramMap: {},
       botContactPending: {},
+      botSuggestPending: {},
+      suggestions: [],
       demoAccount: null,
     };
   }
@@ -239,6 +245,18 @@ async function hydrateUsersDbFromR2() {
       contactThreads: mergeDbObjectsByTimestamp(remote.contactThreads, local.contactThreads, ['updatedAt']),
       contactTelegramMap: { ...(remote.contactTelegramMap || {}), ...(local.contactTelegramMap || {}) },
       botContactPending: { ...(remote.botContactPending || {}), ...(local.botContactPending || {}) },
+      botSuggestPending: { ...(remote.botSuggestPending || {}), ...(local.botSuggestPending || {}) },
+      suggestions: (() => {
+        const sMap = new Map();
+        for (const s of [...(remote.suggestions || []), ...(local.suggestions || [])]) {
+          if (!s || !s.id) continue;
+          const prev = sMap.get(s.id);
+          if (!prev || Number(s.updatedAt || s.ts || 0) >= Number(prev.updatedAt || prev.ts || 0)) {
+            sMap.set(s.id, s);
+          }
+        }
+        return Array.from(sMap.values()).sort((a, b) => Number(b.ts || 0) - Number(a.ts || 0)).slice(0, 300);
+      })(),
       demoAccount: local.demoAccount || remote.demoAccount || null,
     };
     fs.writeFileSync(USERS_DB_FILE, JSON.stringify(merged, null, 2), 'utf8');
@@ -1495,14 +1513,136 @@ async function deliverAdminContactReply(tgBase, { threadId = '', text = '' } = {
   };
 }
 
+function getSharedAdminFeedData(db) {
+  const usersMap = db?.users && typeof db.users === 'object' ? db.users : {};
+  const adminKey = `tg_${ADMIN_TELEGRAM_ID}`;
+  const candidates = [];
+  if (usersMap[adminKey]) candidates.push(usersMap[adminKey]);
+  for (const rec of Object.values(usersMap)) {
+    if (!rec || isDemoTokenOrRecord(rec.sessionString, rec)) continue;
+    if (String(rec.session?.telegramId || '') === ADMIN_TELEGRAM_ID || rec.session?.isAdmin) {
+      candidates.push(rec);
+    }
+  }
+  for (const rec of Object.values(usersMap)) {
+    if (!rec || isDemoTokenOrRecord(rec.sessionString, rec)) continue;
+    candidates.push(rec);
+  }
+
+  let bestRec = null;
+  for (const rec of candidates) {
+    if (!rec) continue;
+    const insLen = Array.isArray(rec.insights) ? rec.insights.length : 0;
+    const chLen = Array.isArray(rec.chats) ? rec.chats.length : 0;
+    if (!bestRec || insLen > (bestRec.insights?.length || 0) || (insLen === (bestRec.insights?.length || 0) && chLen > (bestRec.chats?.length || 0))) {
+      bestRec = rec;
+    }
+  }
+
+  const demo = buildDemoDataset();
+  const hasRealContent = bestRec && ((bestRec.insights && bestRec.insights.length > 0) || (bestRec.chats && bestRec.chats.length > 0));
+  if (hasRealContent) {
+    const folders = Array.isArray(bestRec.folders) && bestRec.folders.length > 0 ? bestRec.folders : [{ id: 'all', title: 'Barcha kanallar va guruhlar', chatsCount: bestRec.chats?.length || 0 }];
+    const chats = Array.isArray(bestRec.chats) ? bestRec.chats : [];
+    const insights = Array.isArray(bestRec.insights) && bestRec.insights.length > 0 ? bestRec.insights : demo.insights;
+    return {
+      adminConnected: Boolean(bestRec.sessionString),
+      isDemoFallback: !Array.isArray(bestRec.insights) || bestRec.insights.length === 0,
+      folders,
+      chats,
+      insights,
+      updatedAt: Number(bestRec.updatedAt || Date.now()),
+    };
+  }
+
+  return {
+    adminConnected: false,
+    isDemoFallback: true,
+    folders: demo.folders,
+    chats: demo.chats,
+    insights: demo.insights,
+    updatedAt: Date.now(),
+  };
+}
+
+function normalizeSuggestionInput(rawLinkOrTitle) {
+  const s = String(rawLinkOrTitle || '').trim().slice(0, 220);
+  if (!s) return { cleanText: '', link: '' };
+  const handleMatch = s.match(/^@([a-zA-Z0-9_]{3,64})$/);
+  if (handleMatch) {
+    return { cleanText: `@${handleMatch[1]}`, link: `https://t.me/${handleMatch[1]}` };
+  }
+  const tmeMatch = s.match(/(?:https?:\/\/)?t\.me\/([a-zA-Z0-9_+/?=-]{3,120})/i);
+  if (tmeMatch) {
+    return { cleanText: `https://t.me/${tmeMatch[1]}`, link: `https://t.me/${tmeMatch[1]}` };
+  }
+  return { cleanText: s, link: '' };
+}
+
+async function saveAndForwardSuggestion(
+  tgBase,
+  { type = 'Kanal', linkOrHandle = '', title = '', note = '', userKey = '', telegramId = '', firstName = '', username = '', source = 'Mini App' } = {}
+) {
+  const norm = normalizeSuggestionInput(linkOrHandle || title);
+  if (!norm.cleanText) return { ok: false, message: 'Kanal, guruh yoki to‘plam havolasi/nomini kiriting.' };
+
+  const validType = ['Kanal', 'Guruh', 'To‘plam'].includes(type) ? type : 'Kanal';
+  const cleanTitle = String(title || '').trim().slice(0, 120);
+  const cleanNote = String(note || '').trim().slice(0, 500);
+  const tgId = String(telegramId || (String(userKey).startsWith('tg_') ? String(userKey).slice(3) : '')).replace(/^tg_/, '').trim();
+  const now = Date.now();
+  const entry = {
+    id: `sug_${now}_${Math.random().toString(36).slice(2, 7)}`,
+    type: validType,
+    linkOrHandle: norm.cleanText,
+    link: norm.link,
+    title: cleanTitle || norm.cleanText,
+    note: cleanNote,
+    status: 'pending',
+    userKey: String(userKey || (tgId ? `tg_${tgId}` : `anon_${now}`)).trim(),
+    telegramId: /^\d+$/.test(tgId) ? tgId : '',
+    firstName: String(firstName || 'Foydalanuvchi').trim().slice(0, 80),
+    username: String(username || '').replace(/^@/, '').trim().slice(0, 64),
+    source,
+    ts: now,
+    updatedAt: now,
+  };
+
+  const db = loadAllUsersDb();
+  if (!Array.isArray(db.suggestions)) db.suggestions = [];
+  db.suggestions = [entry, ...db.suggestions].slice(0, 300);
+  saveAllUsersDb(db);
+
+  if (tgBase) {
+    const meta = [];
+    if (entry.username) meta.push(`@${escapeTgHtml(entry.username)}`);
+    if (entry.telegramId) meta.push(`ID: <code>${escapeTgHtml(entry.telegramId)}</code>`);
+    const msgLines = [
+      `<b>Yangi ${escapeTgHtml(validType)} tavsiyasi (${escapeTgHtml(source)})</b>`,
+      `<b>Kimdan:</b> ${escapeTgHtml(entry.firstName)}${meta.length ? ` • ${meta.join(' • ')}` : ''}`,
+      `<b>Manba:</b> ${escapeTgHtml(entry.linkOrHandle)}`,
+      ...(cleanTitle && cleanTitle !== entry.linkOrHandle ? [`<b>Nomi:</b> ${escapeTgHtml(cleanTitle)}`] : []),
+      ...(cleanNote ? [`<b>Izoh:</b> ${escapeTgHtml(cleanNote)}`] : []),
+    ];
+    await tgApiCall(tgBase, 'sendMessage', {
+      chat_id: ADMIN_TELEGRAM_ID,
+      text: msgLines.join('\n'),
+      parse_mode: 'HTML',
+      disable_web_page_preview: true,
+    });
+  }
+
+  return { ok: true, suggestion: entry };
+}
+
 function buildSecurityGuaranteeText() {
   return [
     `<b>Xavfsizlik va Maxfiylik Kafolati</b>`,
     ``,
-    `• <b>Parol va kod ko‘rinmaydi:</b> SMS kod hamda 2FA parolingiz muallifga ham, serverga ham ko‘rinmaydi va hech qayerga saqlanmaydi — Telegram rasmiy MTProto SRP kriptografik protokoli orqali to‘g‘ridan-to‘g‘ri tasdiqlanadi.`,
-    `• <b>Hisob begonaga ulanmaydi:</b> Sessiyangiz faqat o‘z qurilmangiz va Telegram ID’ngizga izolyatsiya qilinadi, boshqa foydalanuvchi yoki uchinchi shaxsga hech qachon ochilmaydi.`,
-    `• <b>Faqat o‘qish (Read-Only):</b> Agent shaxsiy yozishmalaringizga kirmaydi va nomingizdan xabar yubormaydi — faqat siz tanlagan kanallardagi e’lonlarni saralaydi.`,
-    `• <b>To‘liq nazorat:</b> Istalgan payt <b>Profil -&gt; Chiqish</b> yoki Telegram <b>Sozlamalar -&gt; Qurilmalar (Devices)</b> bo‘limidan sessiyani bir tugma bilan uzishingiz mumkin.`,
+    `• <b>Parol va kod so‘ralmaydi:</b> Oddiy foydalanuvchilardan telefon raqami, SMS kod yoki 2FA parol umuman talab qilinmaydi.`,
+    `• <b>Hisobingiz ulanmaydi:</b> Ilova shaxsiy Telegram hisobingizga kirmaydi, yozishmalarni o‘qimaydi va sizning nomingizdan xabar yubormaydi.`,
+    `• <b>Yagona markaziy oqim:</b> Barcha e’lonlar Admin tomonidan ulangan ochiq va ilmiy/talaba kanallari bazasidan saralanib hammaga taqdim etiladi.`,
+    `• <b>O‘zingizga moslang:</b> Istalgan payt <b>Profil</b>dan kerakli papka/yo‘nalishlarni yoqib-o‘chirishingiz yoki <b>Tavsiya</b> bo‘limidan yangi kanal taklif qilishingiz mumkin.`,
   ].join('\n');
 }
 
@@ -1510,21 +1650,17 @@ function buildStartGuideText(safeName) {
   return [
     `<b>acc.asis — Foydalanish Qo‘llanmasi</b>`,
     ``,
-    `Salom, <b>${safeName}</b>. Agent Telegram kanallaringizdagi e’lonlarni 5 ta yo‘nalishda (Tadbirlar, Ilmiy maqolalar, Volontyorlik, Stipendiyalar, Musobaqalar) saralab beradi.`,
+    `Salom, <b>${safeName}</b>. Agent barcha foydali Telegram kanallaridan e’lonlarni 5 ta yo‘nalishda (Tadbirlar, Ilmiy maqolalar, Volontyorlik, Stipendiyalar, Musobaqalar) saralab beradi.`,
     ``,
     `<b>Boshlash tartibi:</b>`,
-    `1. Pastdagi <b>acc.asis Mini Appni Ochish</b> tugmasini bosing.`,
-    `2. O‘z Telegram raqamingiz, kelgan kod va <b>2FA parolingiz</b> bilan kiring.`,
-    `3. Yoki hoziroq <b>Demo hisob</b> orqali tizimni sinab ko‘ring:`,
-    `   • Raqam: <code>12 345 67 89</code>`,
-    `   • 2FA parol: <code>123456789</code>`,
-    `4. <b>Profil</b>dan kerakli papka/kanallar va yo‘nalishlarni sozlang.`,
-    `5. Muhim e’lonlarda <b>Eslatma</b>ni bosing — barchasi <b>Kalendar</b>da saqlanadi.`,
+    `1. Pastdagi <b>acc.asis Mini Appni Ochish</b> tugmasini bosing — <b>login yoki parol kiritish shart emas</b>.`,
+    `2. <b>Profil</b>dan kerakli papka/kanallar va yo‘nalishlarni o‘zingizga moslab sozlang.`,
+    `3. Muhim e’lonlarda <b>Eslatma</b>ni bosing — barchasi <b>Kalendar</b>da saqlanadi.`,
+    `4. Foydali kanal, guruh yoki to‘plam qo‘shmoqchi bo‘lsangiz, /tavsiya buyrug‘i yoki ilovadagi <b>Tavsiya</b> bo‘limidan yuboring.`,
     ``,
-    `<b>Xavfsizlik kafolati:</b>`,
-    `• SMS kod va 2FA parolingiz hech kimga (hatto muallifga ham) ko‘rinmaydi va saqlanmaydi.`,
-    `• Hisobingiz boshqa hech kimga ulanmaydi — sessiya faqat o‘zingizga izolyatsiya qilinadi.`,
-    `• Agent shaxsiy chatlarga kirmaydi va xabar yubormaydi; istalgan payt <b>Profil -&gt; Chiqish</b> orqali uzish mumkin.`,
+    `<b>Maxfiylik kafolati:</b>`,
+    `• Sizdan hech qanday telefon raqam, SMS kod yoki 2FA parol so‘ralmaydi.`,
+    `• Shaxsiy hisobingizga ulanmaydi va shaxsiy chatlaringizga umuman kirilmaydi.`,
   ].join('\n');
 }
 
@@ -1542,6 +1678,7 @@ async function handleBotUpdate(tgBase, upd) {
         { text: 'Xavfsizlik kafolati', callback_data: 'show_security' },
       ],
       [
+        { text: 'Kanal tavsiya qilish', callback_data: 'start_suggest' },
         { text: 'Muallif bilan aloqa', callback_data: 'start_contact' },
       ],
     ],
@@ -1747,6 +1884,42 @@ async function handleBotUpdate(tgBase, upd) {
       return;
     }
 
+    if (cmd === '/tavsiya' || cmd === '/suggest' || cmd === '/kanal') {
+      const inlineSug = text.replace(/^\/\S+(?:\s+|$)/, '').trim();
+      const db = loadAllUsersDb();
+      if (inlineSug) {
+        if (db.botSuggestPending?.[String(chatId)]) {
+          delete db.botSuggestPending[String(chatId)];
+          saveAllUsersDb(db);
+        }
+        await saveAndForwardSuggestion(tgBase, {
+          type: 'Kanal',
+          linkOrHandle: inlineSug,
+          userKey: fromId ? `tg_${fromId}` : `bot_${chatId}`,
+          telegramId: fromId || String(chatId),
+          firstName: fullSenderName,
+          username: msg.from?.username || '',
+          source: 'Bot',
+        });
+        await tgApiCall(tgBase, 'sendMessage', {
+          chat_id: chatId,
+          text: 'Tavsiyangiz qabul qilindi va Adminga yuborildi. Ko‘rib chiqilgach bazaga qo‘shiladi.',
+        });
+        return;
+      }
+      if (!db.botSuggestPending) db.botSuggestPending = {};
+      db.botSuggestPending[String(chatId)] = Date.now();
+      saveAllUsersDb(db);
+      await tgApiCall(tgBase, 'sendMessage', {
+        chat_id: chatId,
+        text: 'Tavsiya qilmoqchi bo‘lgan Telegram kanal, guruh (@username yoki havola) yoki to‘plam nomini yozib yuboring:',
+        reply_markup: {
+          inline_keyboard: [[{ text: 'Bekor qilish', callback_data: 'cancel_suggest' }]],
+        },
+      });
+      return;
+    }
+
     if (cmd === '/help') {
       await tgApiCall(tgBase, 'sendMessage', {
         chat_id: chatId,
@@ -1755,9 +1928,10 @@ async function handleBotUpdate(tgBase, upd) {
           `• /start — Agentni ishga tushirish`,
           `• /app — Mini Appni darhol ochish`,
           `• /calendar — Kalendar va saqlangan eslatmalar`,
+          `• /tavsiya — Kanal, guruh yoki to‘plam tavsiya qilish`,
           `• /contact — Muallif bilan bog‘lanish`,
           `• /modules — 5 ta yo‘nalish haqida`,
-          `• /security — 2FA xavfsizlik qoidasi`,
+          `• /security — Maxfiylik va xavfsizlik kafolati`,
           `• /help — Yordam oynasi`,
         ].join('\n'),
         parse_mode: 'HTML',
@@ -1766,9 +1940,28 @@ async function handleBotUpdate(tgBase, upd) {
       return;
     }
 
-    // /contact bosilgandan keyingi oddiy xabarni muallifga uzatish
+    // /tavsiya yoki /contact bosilgandan keyingi oddiy xabarni tegishli bo'limga uzatish
     if (!text.startsWith('/')) {
       const db = loadAllUsersDb();
+      const pendingSugTs = Number(db.botSuggestPending?.[String(chatId)] || 0);
+      if (pendingSugTs > 0 && Date.now() - pendingSugTs < 30 * 60 * 1000) {
+        delete db.botSuggestPending[String(chatId)];
+        saveAllUsersDb(db);
+        await saveAndForwardSuggestion(tgBase, {
+          type: 'Kanal',
+          linkOrHandle: text,
+          userKey: fromId ? `tg_${fromId}` : `bot_${chatId}`,
+          telegramId: fromId || String(chatId),
+          firstName: fullSenderName,
+          username: msg.from?.username || '',
+          source: 'Bot',
+        });
+        await tgApiCall(tgBase, 'sendMessage', {
+          chat_id: chatId,
+          text: 'Tavsiyangiz qabul qilindi va Adminga yuborildi. Ko‘rib chiqilgach bazaga qo‘shiladi.',
+        });
+        return;
+      }
       const pendingTs = Number(db.botContactPending?.[String(chatId)] || 0);
       if (pendingTs > 0 && Date.now() - pendingTs < 30 * 60 * 1000) {
         delete db.botContactPending[String(chatId)];
@@ -1800,7 +1993,29 @@ async function handleBotUpdate(tgBase, upd) {
 
     await tgApiCall(tgBase, 'answerCallbackQuery', { callback_query_id: cq.id }, 5000);
 
-    if (chatId && cq.data === 'cancel_contact') {
+    if (chatId && cq.data === 'cancel_suggest') {
+      const db = loadAllUsersDb();
+      if (db.botSuggestPending?.[String(chatId)]) {
+        delete db.botSuggestPending[String(chatId)];
+        saveAllUsersDb(db);
+      }
+      await tgApiCall(tgBase, 'sendMessage', {
+        chat_id: chatId,
+        text: 'Bekor qilindi.',
+      });
+    } else if (chatId && cq.data === 'start_suggest') {
+      const db = loadAllUsersDb();
+      if (!db.botSuggestPending) db.botSuggestPending = {};
+      db.botSuggestPending[String(chatId)] = Date.now();
+      saveAllUsersDb(db);
+      await tgApiCall(tgBase, 'sendMessage', {
+        chat_id: chatId,
+        text: 'Tavsiya qilmoqchi bo‘lgan Telegram kanal, guruh (@username yoki havola) yoki to‘plam nomini yozib yuboring:',
+        reply_markup: {
+          inline_keyboard: [[{ text: 'Bekor qilish', callback_data: 'cancel_suggest' }]],
+        },
+      });
+    } else if (chatId && cq.data === 'cancel_contact') {
       const db = loadAllUsersDb();
       if (db.botContactPending?.[String(chatId)]) {
         delete db.botContactPending[String(chatId)];
@@ -1895,9 +2110,10 @@ async function pollTelegramBot() {
           { command: 'start', description: 'Agentni ishga tushirish' },
           { command: 'app', description: 'acc.asis Mini Appni ochish' },
           { command: 'calendar', description: 'Kalendar va eslatmalar savati' },
+          { command: 'tavsiya', description: 'Kanal yoki guruh tavsiya qilish' },
           { command: 'contact', description: 'Muallif bilan bog‘lanish' },
           { command: 'modules', description: '5 ta yo‘nalish haqida' },
-          { command: 'security', description: '2FA xavfsizlik qoidasi' },
+          { command: 'security', description: 'Xavfsizlik va maxfiylik kafolati' },
           { command: 'help', description: 'Yordam va barcha buyruqlar' },
         ],
       }),
@@ -2569,7 +2785,126 @@ async function handleRequest(req, res) {
   const headerUserKey = String(req.headers['x-acas-user-key'] || url.searchParams.get('userKey') || '').trim();
   const headerSecret = String(req.headers['x-acas-secret'] || url.searchParams.get('secret') || '').trim();
 
-  // Check persistent session on page load — STRICTLY ISOLATED PER USER (userKey + clientSecret/sessionString)!
+  // OCHIQ UMUMIY OQIM (Zero-Login Public Shared Feed — Admin hisobidagi barcha ma'lumotlarni hammaga ko'rsatadi)
+  if (url.pathname === '/api/public/feed' && req.method === 'GET') {
+    const db = loadAllUsersDb();
+    const shared = getSharedAdminFeedData(db);
+    const callerKey = headerUserKey || `anon_${Date.now()}`;
+    const savedRec = loadUserSession(callerKey, headerSecret, headerToken);
+    const isCallerAdmin = checkIsAdminRecord(callerKey, savedRec);
+    const tgId = callerKey.startsWith('tg_') ? callerKey.slice(3) : String(savedRec?.session?.telegramId || '');
+    if (callerKey && !callerKey.startsWith('anon_')) {
+      upsertUserRegistry(db, {
+        userKey: callerKey,
+        telegramId: tgId,
+        hasUsedMiniApp: true,
+        authStatus: isCallerAdmin && savedRec?.sessionString ? 'connected' : 'public_viewer',
+        lastSeenAt: Date.now(),
+      });
+      saveAllUsersDb(db);
+    }
+    const canonKey = resolveCanonicalRegistryKey(db, { telegramId: tgId, userKey: callerKey });
+    const regPrefs = canonKey && db.userRegistry?.[canonKey]?.savedPrefs ? db.userRegistry[canonKey].savedPrefs : null;
+    const savedPrefs = pickNewestSavedPrefs([savedRec, regPrefs]);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(
+      JSON.stringify({
+        ok: true,
+        authenticated: true,
+        publicMode: !isCallerAdmin,
+        isAdmin: isCallerAdmin,
+        adminConnected: shared.adminConnected,
+        isDemoFallback: shared.isDemoFallback,
+        userKey: callerKey,
+        folders: shared.folders,
+        chats: shared.chats,
+        insights: shared.insights,
+        updatedAt: shared.updatedAt,
+        selectedFolderIds: savedPrefs?.selectedFolderIds || ['all'],
+        enabledModules: savedPrefs?.enabledModules || { events: true, conferences: true, volunteering: true, scholarships: true, competitions: true },
+        uiPrefs: savedPrefs?.uiPrefs || sanitizeUiPrefs(null),
+        prefsUpdatedAt: Number(savedPrefs?.prefsUpdatedAt || 0),
+        savedReminders: savedRec?.savedReminders || [],
+      })
+    );
+  }
+
+  // KANAL / GURUH / TO'PLAM TAVSIYALARI API
+  if (url.pathname === '/api/suggestions' && req.method === 'GET') {
+    const db = loadAllUsersDb();
+    const callerRecord = loadUserSession(headerUserKey, headerSecret, headerToken);
+    const isCallerAdmin = checkIsAdminRecord(headerUserKey, callerRecord);
+    const allList = Array.isArray(db.suggestions) ? db.suggestions : [];
+    const tgId = String(callerRecord?.session?.telegramId || (headerUserKey.startsWith('tg_') ? headerUserKey.slice(3) : '')).trim();
+    const list = isCallerAdmin
+      ? allList
+      : allList.filter((s) => s && ((headerUserKey && s.userKey === headerUserKey) || (tgId && s.telegramId === tgId)));
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({ ok: true, isAdmin: isCallerAdmin, suggestions: list }));
+  }
+
+  if (url.pathname === '/api/suggestions' && req.method === 'POST') {
+    const body = await readJson();
+    const userKey = String(body?.userKey || headerUserKey || '').trim();
+    const saved = loadUserSession(userKey, headerSecret, headerToken);
+    const tgBase = BOT_TOKEN ? `https://api.telegram.org/bot${BOT_TOKEN}` : '';
+    const result = await saveAndForwardSuggestion(tgBase, {
+      type: body?.type || 'Kanal',
+      linkOrHandle: body?.linkOrHandle || '',
+      title: body?.title || '',
+      note: body?.note || '',
+      userKey,
+      telegramId: body?.telegramId || saved?.session?.telegramId || '',
+      firstName: body?.firstName || saved?.session?.firstName || 'Foydalanuvchi',
+      username: body?.username || saved?.session?.username || '',
+      source: 'Mini App',
+    });
+    if (!result.ok) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify(result));
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({ ok: true, suggestion: result.suggestion }));
+  }
+
+  if (url.pathname === '/api/suggestions/status' && req.method === 'POST') {
+    const body = await readJson();
+    const callerKey = String(body?.userKey || headerUserKey || '').trim();
+    const callerRecord = loadUserSession(callerKey, headerSecret, headerToken);
+    if (!checkIsAdminRecord(callerKey, callerRecord)) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ ok: false, message: 'Ruxsat rad etildi.' }));
+    }
+    const sid = String(body?.id || '').trim();
+    const nextStatus = ['approved', 'rejected', 'pending'].includes(body?.status) ? body.status : '';
+    if (!sid || !nextStatus) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ ok: false, message: 'Noto‘g‘ri so‘rov.' }));
+    }
+    const db = loadAllUsersDb();
+    const idx = (db.suggestions || []).findIndex((s) => s && s.id === sid);
+    if (idx < 0) {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ ok: false, message: 'Tavsiya topilmadi.' }));
+    }
+    db.suggestions[idx] = { ...db.suggestions[idx], status: nextStatus, updatedAt: Date.now() };
+    saveAllUsersDb(db);
+
+    const sug = db.suggestions[idx];
+    if (nextStatus === 'approved' && BOT_TOKEN && /^\d+$/.test(String(sug.telegramId || ''))) {
+      const tgBase = `https://api.telegram.org/bot${BOT_TOKEN}`;
+      await tgApiCall(tgBase, 'sendMessage', {
+        chat_id: sug.telegramId,
+        text: `<b>acc.asis</b>: Tavsiyangiz (<code>${escapeTgHtml(sug.linkOrHandle)}</code>) ko‘rib chiqildi va qo‘shish uchun tasdiqlandi.`,
+        parse_mode: 'HTML',
+        disable_web_page_preview: true,
+      });
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({ ok: true, suggestion: db.suggestions[idx] }));
+  }
+
+  // Check persistent session on page load — Admin keeps live MTProto access; everyone else gets zero-login public feed!
   if (url.pathname === '/api/auth/session' && (req.method === 'GET' || req.method === 'POST')) {
     let userKey = headerUserKey;
     let clientSecret = headerSecret;
@@ -2682,12 +3017,90 @@ async function handleRequest(req, res) {
       });
     }
 
+    const isCallerAdminInit = checkIsAdminRecord(userKey, existingSaved);
+    if (!isCallerAdminInit) {
+      const pubDb = loadAllUsersDb();
+      const shared = getSharedAdminFeedData(pubDb);
+      const tgIdPub = userKey.startsWith('tg_') ? userKey.slice(3) : '';
+      const canonPub = resolveCanonicalRegistryKey(pubDb, { telegramId: tgIdPub, userKey });
+      if (userKey && !userKey.startsWith('anon_')) {
+        upsertUserRegistry(pubDb, {
+          userKey,
+          telegramId: tgIdPub,
+          hasUsedMiniApp: true,
+          authStatus: 'public_viewer',
+          lastSeenAt: Date.now(),
+        });
+      }
+      const regPrefsPub = canonPub && pubDb.userRegistry?.[canonPub]?.savedPrefs ? pubDb.userRegistry[canonPub].savedPrefs : null;
+      const incomingTsPub = Number(body?.prefsUpdatedAt || 0);
+      const regTsPub = Number(regPrefsPub?.prefsUpdatedAt || 0);
+      const hasIncPub =
+        Array.isArray(body?.selectedFolderIds) ||
+        Boolean(sanitizeEnabledModules(body?.enabledModules)) ||
+        Boolean(body?.uiPrefs && typeof body.uiPrefs === 'object');
+      let finalPubPrefs = regPrefsPub;
+      if (hasIncPub && incomingTsPub > regTsPub) {
+        finalPubPrefs = persistUserPreferences(pubDb, {
+          userKey,
+          telegramId: tgIdPub,
+          selectedFolderIds: body?.selectedFolderIds,
+          enabledModules: body?.enabledModules,
+          uiPrefs: body?.uiPrefs,
+          prefsUpdatedAt: incomingTsPub,
+        });
+      }
+      saveAllUsersDb(pubDb);
+      const savedPubRec = pubDb.users?.[userKey] || pubDb.users?.[`tg_${tgIdPub}`] || null;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(
+        JSON.stringify({
+          ok: true,
+          authenticated: true,
+          publicMode: true,
+          isAdmin: false,
+          adminConnected: shared.adminConnected,
+          isDemoFallback: shared.isDemoFallback,
+          userKey,
+          folders: shared.folders,
+          chats: shared.chats,
+          insights: shared.insights,
+          updatedAt: shared.updatedAt,
+          selectedFolderIds: finalPubPrefs?.selectedFolderIds || ['all'],
+          enabledModules: finalPubPrefs?.enabledModules || { events: true, conferences: true, volunteering: true, scholarships: true, competitions: true },
+          uiPrefs: sanitizeUiPrefs(finalPubPrefs?.uiPrefs),
+          prefsUpdatedAt: Number(finalPubPrefs?.prefsUpdatedAt || 0),
+          savedReminders: savedPubRec?.savedReminders || [],
+        })
+      );
+    }
+
     const client = await getOrRestoreAuthenticatedClient(userKey, clientSecret, incomingToken, incomingMeta);
     let saved = loadUserSession(userKey, clientSecret, incomingToken);
 
     if (!saved || !saved.sessionString) {
+      const admDb = loadAllUsersDb();
+      const sharedAdm = getSharedAdminFeedData(admDb);
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      return res.end(JSON.stringify({ ok: true, authenticated: false, reason: 'no_saved_session_for_user' }));
+      return res.end(
+        JSON.stringify({
+          ok: true,
+          authenticated: true,
+          publicMode: false,
+          isAdmin: true,
+          adminConnected: sharedAdm.adminConnected,
+          userKey,
+          folders: sharedAdm.folders,
+          chats: sharedAdm.chats,
+          insights: sharedAdm.insights,
+          updatedAt: sharedAdm.updatedAt,
+          selectedFolderIds: ['all'],
+          enabledModules: { events: true, conferences: true, volunteering: true, scholarships: true, competitions: true },
+          uiPrefs: sanitizeUiPrefs(null),
+          prefsUpdatedAt: 0,
+          savedReminders: [],
+        })
+      );
     }
 
     // Mijozdagi va serverdagi/registrydagi preference'larni prefsUpdatedAt bo'yicha solishtirib eng yangisini saqlaymiz
@@ -3350,12 +3763,13 @@ async function handleRequest(req, res) {
     }
     const client = await getOrRestoreAuthenticatedClient(headerUserKey, headerSecret, headerToken);
     if (!client) {
-      if (saved && saved.folders) {
+      if (saved && saved.folders && saved.folders.length > 0) {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         return res.end(JSON.stringify({ ok: true, folders: saved.folders || [], chats: saved.chats || [] }));
       }
+      const sharedFd = getSharedAdminFeedData(loadAllUsersDb());
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      return res.end(JSON.stringify({ ok: false, message: 'Telegram bilan qayta ulanilmoqda...' }));
+      return res.end(JSON.stringify({ ok: true, publicMode: true, folders: sharedFd.folders, chats: sharedFd.chats }));
     }
     try {
       const force = url.searchParams.get('refresh') === '1';
@@ -3580,6 +3994,19 @@ async function handleRequest(req, res) {
     const body = await readJson();
     const { phoneNumber, userKey: bodyUserKey } = body;
     const userKey = String(bodyUserKey || headerUserKey || 'anon').trim();
+    const isAllowedAdminCaller =
+      userKey === `tg_${ADMIN_TELEGRAM_ID}` ||
+      Boolean(body?.adminUnlock) ||
+      !process.env.RENDER;
+    if (!isAllowedAdminCaller) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      return res.end(
+        JSON.stringify({
+          ok: false,
+          message: 'Faqat Admin hisobini ulash mumkin. Oddiy foydalanuvchilar tizimdan loginsiz foydalanadi.',
+        })
+      );
+    }
     const cleanPhone = String(phoneNumber || '').replace(/[^\d+]/g, '');
     if (isDemoPhoneNumber(cleanPhone)) {
       ensurePermanentDemoSeedInDb();
@@ -3813,7 +4240,22 @@ async function handleRequest(req, res) {
 
       const me = await entry.client.getMe().catch(() => ({}));
       const tgId = String(me?.id || '').replace(/^-/, '').trim();
-      const isAdmin = tgId === ADMIN_TELEGRAM_ID || String(userKey).replace(/^tg_/, '') === ADMIN_TELEGRAM_ID;
+      const isAdmin = tgId === ADMIN_TELEGRAM_ID;
+      if (!isAdmin) {
+        try {
+          if (g?.Api?.auth?.LogOut) await entry.client.invoke(new g.Api.auth.LogOut()).catch(() => {});
+          await entry.client.disconnect().catch(() => {});
+        } catch {}
+        userClientsMap.delete(userKey);
+        clientMap.delete(pendingKey);
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        return res.end(
+          JSON.stringify({
+            ok: false,
+            message: 'Faqat loyiha Admini (ID: 8004724563) MTProto hisobini ulay oladi. Oddiy foydalanuvchilarga kirish loginsiz ochiq.',
+          })
+        );
+      }
       const fullName =
         [me?.firstName, me?.lastName].filter(Boolean).join(' ') || cleanPhone;
 
@@ -4109,7 +4551,97 @@ const UPCOMING_CTA_RE = new RegExp(
 
 const PRIORITY = ['scholarships', 'volunteering', 'competitions', 'conferences', 'events'];
 const BOILERPLATE_FOOTER_RE = /^(?:👉|📢|🔗|📲|\s)*(?:@\w+|https?:\/\/t\.me\/\w+|kanal(?:imiz)?ga obuna|bizning ijtimoiy|rasmiy sahifa|telegram\s*\|\s*instagram)/i;
-const GENERIC_HEADER_RE = /^(?:e['‘’`ʻʼ]?lon|diqqat|eslatma|e['‘’`ʻʼ]?tirof|etirof|demak|yangilik)[!.,:\s]*$|^[0-9\uFE0F\u20E3\s]+$/iu;
+const GENERIC_HEADER_RE = /^(?:assalomu\s+alaykum(?:\s+hurmatli)?|hurmatli\s+(?:talabalar|do'?stlar|ishtirokchilar|yoshlar|hamkasblar|obunachilar)|barchaga\s+salom|xayrli\s+kun|diqqat|muhim\s+e'?lon|xushxabar|yaxshi\s+xabar|qaynoq\s+yangilik|shoshiling|e['‘’`ʻʼ]?lon|eslatma|e['‘’`ʻʼ]?tirof|etirof|demak|yangilik|qabul\s+boshlandi)[!.,:\s—\-]*$|^[0-9\uFE0F\u20E3\s]+$/iu;
+
+const POST_TOPIC_RULES = [
+  ['IT / AI', /\b(it|ai|dasturlash|hackathon|xakaton|hakaton|python|javascript|cyber|kiberxavfsizlik|data\s+science|sun'?iy\s+intellekt|machine\s+learning|backend|frontend|robotics|robototexnika|coding|dev)\b/i],
+  ['Biznes', /\b(startap|startup|biznes|tadbirkor|marketing|moliya|investitsiya|iqtisod|management|menejment|pitch|mvp|akselerator|accelerator|fintech)\b/i],
+  ['Xorij', /\b(xorij|xalqaro|international|erasmus|fulbright|daad|chevening|hungaricum|mext|gks|exchange|almashinuv|aqsh|usa|yevropa|europe|germaniya|koreya|yaponiya|angliya|turkiya|xitoy)\b/i],
+  ['Ilm-fan', /\b(ilmiy|maqola|tezis|avtoreferat|konferensiya|anjuman|oak|scopus|jurnal|journal|research|akademik|doktorantura|phd)\b/i],
+  ['Intellektual', /\b(zakovat|breyn|debat|debate|munozara|olimpiada|olympiad|icpc|quiz|kviz|shaxmat)\b/i],
+  ['Dizayn', /\b(dizayn|design|ui|ux|grafik|3d|arxitektura|san'?at|ijod|media|foto|video|montaj)\b/i],
+  ['Huquq', /\b(huquq|yuridik|yurisprudensiya|law|qonun|diplomatiya|siyosat|model\s+un|bmt)\b/i],
+  ['Tibbiyot', /\b(tibbiyot|meditsina|medicine|biologiya|farmatsevtika|sog'?liq|shifokor|klinik|biotexnologiya)\b/i],
+];
+
+function detectPostTopics(lowerText, moduleId) {
+  const found = [];
+  for (const [label, rx] of POST_TOPIC_RULES) {
+    if (rx.test(lowerText)) {
+      found.push(label);
+      if (found.length >= 2) break;
+    }
+  }
+  if (found.length === 0 && moduleId === 'conferences') found.push('Ilm-fan');
+  if (found.length === 0 && moduleId === 'scholarships') found.push('Xorij');
+  return found;
+}
+
+function cleanRawTitleLine(s) {
+  return String(s || '')
+    .replace(/\[([^\]]+)\]\(https?:\/\/[^)]+\)/gi, '$1')
+    .replace(/[*_`~]/g, '')
+    .replace(/#\S+/g, '')
+    .replace(/https?:\/\/\S+/g, '')
+    .replace(/^[^\p{L}\p{N}«"“(]+/u, '')
+    .replace(/[\s:\-–—,;👇👉📢🔗📲]+$/gu, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function truncateAtWordBoundary(str, maxLen = 96) {
+  const clean = String(str || '').trim();
+  if (clean.length <= maxLen) return clean;
+  const sliced = clean.slice(0, maxLen);
+  const lastSpace = sliced.lastIndexOf(' ');
+  if (lastSpace >= Math.floor(maxLen * 0.55)) {
+    return sliced.slice(0, lastSpace).replace(/[,:\-–—\s]+$/, '') + '…';
+  }
+  return sliced + '…';
+}
+
+function extractCleanPostTitle(meaningfulLines) {
+  const cleanedLines = (meaningfulLines || []).map(cleanRawTitleLine).filter(Boolean);
+  if (cleanedLines.length === 0) return { title: 'E’lon', titleIdx: 0, cleanedLines };
+
+  const DOMAIN_HINT_RE = /hackathon|xakaton|hakaton|grant|stipendiya|scholarship|fellowship|olimpiada|olympiad|konferensiya|anjuman|zakovat|debat|debate|forum|volontyor|tanlov|musobaqa|startap|startup|kurs|stajirovka|exchange/i;
+  let bestIdx = 0;
+  let bestScore = -999;
+  const scanLimit = Math.min(5, cleanedLines.length);
+
+  for (let i = 0; i < scanLimit; i++) {
+    const line = cleanedLines[i];
+    const norm = normalizeUzbekTextForClassifier(line);
+    if (GENERIC_HEADER_RE.test(norm) || line.length < 10) continue;
+    if (/^\d{1,2}[./\-]\d{1,2}(?:[./\-]\d{2,4})?$/.test(line)) continue;
+
+    let score = 20 - i * 4;
+    if (DOMAIN_HINT_RE.test(norm)) score += 18;
+    if (/[«"“].+[»"”]/.test(line)) score += 8;
+    if (line.length >= 18 && line.length <= 105) score += 6;
+    if (score > bestScore) {
+      bestScore = score;
+      bestIdx = i;
+    }
+  }
+
+  // Agar birinchi 5 qator hammasi generic bo'lsa, birinchi nomzodga tushamiz
+  if (bestScore === -999) {
+    bestIdx = cleanedLines.findIndex((l) => l.length >= 10 && !GENERIC_HEADER_RE.test(normalizeUzbekTextForClassifier(l)));
+    if (bestIdx < 0) bestIdx = 0;
+  }
+
+  let rawChosen = cleanedLines[bestIdx] || cleanedLines[0] || 'E’lon';
+  if (rawChosen.length > 105) {
+    const firstSentence = rawChosen.split(/(?<=[.!?])\s+/)[0];
+    if (firstSentence && firstSentence.length >= 16) rawChosen = firstSentence;
+  }
+  return {
+    title: truncateAtWordBoundary(rawChosen, 96),
+    titleIdx: bestIdx,
+    cleanedLines,
+  };
+}
 
 const CYR_TO_LAT_CLASSIFIER = {
   а:'a', б:'b', в:'v', г:'g', д:'d', е:'e', ё:'yo', ж:'j', з:'z', и:'i',
@@ -4137,38 +4669,201 @@ function normalizeUzbekTextForClassifier(raw) {
   return out;
 }
 
-const UZ_MONTHS = { yanvar: 0, fevral: 1, mart: 2, aprel: 3, may: 4, iyun: 5, iyul: 6, avgust: 7, sentabr: 8, sentyabr: 8, oktabr: 9, oktyabr: 9, noyabr: 10, dekabr: 11 };
-const MONTH_RE = Object.keys(UZ_MONTHS).join('|');
+const ALL_MONTHS_MAP = {
+  yanvar: 0, fevral: 1, mart: 2, aprel: 3, may: 4, iyun: 5,
+  iyul: 6, avgust: 7, sentabr: 8, sentyabr: 8, oktabr: 9, oktyabr: 9, noyabr: 10, dekabr: 11,
+  yanvarya: 0, fevralya: 1, marta: 2, aprelya: 3, maya: 4, iyunya: 5,
+  iyulya: 6, avgusta: 7, sentyabrya: 8, oktyabrya: 9, noyabrya: 10, dekabrya: 11,
+  january: 0, jan: 0, february: 1, feb: 1, march: 2, mar: 2, april: 3, apr: 3,
+  june: 5, jun: 5, july: 6, jul: 6, august: 7, aug: 7,
+  september: 8, sept: 8, sep: 8, october: 9, oct: 9, november: 10, nov: 10, december: 11, dec: 11
+};
+const UZ_MONTHS_CANON = ['yanvar', 'fevral', 'mart', 'aprel', 'may', 'iyun', 'iyul', 'avgust', 'sentabr', 'oktabr', 'noyabr', 'dekabr'];
+const MONTH_RE = Object.keys(ALL_MONTHS_MAP).sort((a, b) => b.length - a.length).join('|');
+const DATE_IGNORE_LINE_RE = /farmon|qaror|\bqonun\b|konstitutsiya|tug['‘’ʻ]?ilgan|asos\s+solingan|tashkil\s+topgan|\bsonli\b|\bpf-\d|\bpq-\d|\bo['‘’ʻ]?rq-\d|yildan\s+beri|\byilgi\b/i;
+const DEADLINE_CTX_RE = /deadline|oxirgi\s+muddat|so['‘’ʻ]?nggi\s+muddat|so['‘’ʻ]?nggi\s+kun|\bmuddat|gacha\b|qadar\b|qabul.{0,22}(?:tugaydi|yakun)|ariza.{0,22}gacha|ro['‘’ʻ]?yxatdan\s+o['‘’ʻ]?t|\buntil\b|\bby\b|\bcloses\b|apply\s+before|\bdo\s+\d/i;
+const EVENT_CTX_RE = /\bsana\b|\bvaqt|\bqachon\b|bo['‘’ʻ]?lib\s+o['‘’ʻ]?tadi|o['‘’ʻ]?tkaziladi|boshlanadi|\bkuni\b|\bdate\b|\bwhen\b|\bstarts?\b/i;
 
-function findFutureDate(text) {
-  const cleanText = normalizeUzbekTextForClassifier(text);
+function makeValidDate(y, m, d) {
+  if (!Number.isInteger(y) || !Number.isInteger(m) || !Number.isInteger(d)) return null;
+  if (y < 2020 || y > 2035 || m < 0 || m > 11 || d < 1 || d > 31) return null;
+  const dt = new Date(y, m, d);
+  if (Number.isNaN(dt.getTime())) return null;
+  if (dt.getFullYear() !== y || dt.getMonth() !== m || dt.getDate() !== d) return null;
+  return dt;
+}
+
+function formatIsoDate(dt) {
+  return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
+}
+
+function formatCanonUzDate(dt, currentYear) {
+  const base = `${dt.getDate()}-${UZ_MONTHS_CANON[dt.getMonth()]}`;
+  return dt.getFullYear() !== currentYear ? `${base} ${dt.getFullYear()}` : base;
+}
+
+function extractBestPostDate(text, moduleId = 'events', postedAtSec = 0) {
   const now = new Date();
   const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  const found = [];
-  const re1 = new RegExp(`\\b(\\d{1,2})\\s*[-–.]?\\s*(${MONTH_RE})(?:\\s*,?\\s*(20\\d{2}))?`, 'gi');
-  let m;
-  while ((m = re1.exec(cleanText))) {
-    const day = Number(m[1]);
-    if (day < 1 || day > 31) continue;
-    const mi = UZ_MONTHS[m[2].toLowerCase()];
-    const y = m[3] ? Number(m[3]) : today.getFullYear();
-    let dt = new Date(y, mi, day);
-    // Faqat noyabr-dekabr oyida kelgusi yilning yanvar-aprel oylari yil almashadi;
-    // o'tib ketgan sentabr-oktabr sanalari 2027 ga aylanib ketmasligi shart!
-    if (!m[3] && dt < today && today.getMonth() >= 10 && mi <= 3) {
-      dt = new Date(y + 1, mi, day);
+  const postedDt = postedAtSec > 0 ? new Date(postedAtSec * 1000) : null;
+  const postedDay = postedDt && !Number.isNaN(postedDt.getTime())
+    ? new Date(postedDt.getFullYear(), postedDt.getMonth(), postedDt.getDate())
+    : null;
+
+  const resolveInferredYear = (mi, ctxStr) => {
+    const preYear = ctxStr.match(/\b(20\d{2})\s*-?\s*yil/i);
+    if (preYear) return Number(preYear[1]);
+    if (postedDay) {
+      let y = postedDay.getFullYear();
+      if (mi < postedDay.getMonth() - 2) y += 1;
+      return y;
     }
-    found.push({ label: m[0].trim(), dt });
+    let y = today.getFullYear();
+    if (today.getMonth() >= 9 && mi <= 3) y += 1;
+    return y;
+  };
+
+  const lines = String(text || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const candidates = [];
+
+  for (const rawLine of lines) {
+    const lineNorm = normalizeUzbekTextForClassifier(rawLine);
+    if (!lineNorm || DATE_IGNORE_LINE_RE.test(lineNorm)) continue;
+
+    const isDeadline = DEADLINE_CTX_RE.test(lineNorm);
+    const isEvent = EVENT_CTX_RE.test(lineNorm);
+    const tier = isDeadline ? 1 : isEvent ? 2 : 3;
+    const baseScore = isDeadline ? 100 : isEvent ? 55 : 10;
+
+    const pushCandidate = (dt, matchIndex = 0, matchedText = '') => {
+      if (!dt) return;
+      const aroundStart = Math.max(0, matchIndex - 18);
+      const aroundEnd = Math.min(lineNorm.length, matchIndex + matchedText.length + 18);
+      const localCtx = lineNorm.slice(aroundStart, aroundEnd);
+      const mLower = String(matchedText || '').toLowerCase();
+
+      let ctxDelta = 0;
+      if (/(?:gacha|qadar)\b/.test(mLower) || /\b(deadline|oxirgi\s+muddat|so'?nggi\s+muddat|until|apply\s+before)\b/.test(localCtx)) {
+        ctxDelta += 35;
+      } else if (/(?:dan|boshlab)\b/.test(mLower) && !/(?:gacha|qadar)\b/.test(mLower)) {
+        ctxDelta -= 20;
+      }
+
+      candidates.push({
+        dt,
+        tier,
+        score: baseScore + ctxDelta,
+        iso: formatIsoDate(dt),
+        label: formatCanonUzDate(dt, today.getFullYear()),
+      });
+    };
+
+    const usedSpans = [];
+    const spanOverlaps = (start, end) => usedSpans.some(([s, e]) => start < e && end > s);
+
+    // 1. YYYY-yil DD-month (e.g. "2026-yil 25-dekabr", "2025-yilning 20-dekabrigacha")
+    const reYearFirst = new RegExp(`\\b(20\\d{2})\\s*-?\\s*yil(?:ning|gi|i)?\\s*(?:\\d{1,2}\\s*[-–—]\\s*)?(\\d{1,2})\\s*[-–.]?\\s*(${MONTH_RE})(?:gacha|qadar|ga|da|dan|ning|i)?\\b`, 'gi');
+    let m;
+    while ((m = reYearFirst.exec(lineNorm))) {
+      usedSpans.push([m.index, m.index + m[0].length]);
+      const y = Number(m[1]);
+      const day = Number(m[2]);
+      const mi = ALL_MONTHS_MAP[m[3].toLowerCase()];
+      pushCandidate(makeValidDate(y, mi, day), m.index, m[0]);
+    }
+
+    // 2. Day-month / range: "20-25 dekabr 2026", "25-dekabrgacha", "25 December 2026", "25 dekabrya"
+    const reDayMonth = new RegExp(`(?:\\b\\d{1,2}\\s*[-–—]\\s*)?\\b(\\d{1,2})\\s*[-–.]?\\s*(${MONTH_RE})(?:gacha|qadar|ga|da|dan|ning|i)?(?:\\s*,?\\s*(20\\d{2}))?\\b`, 'gi');
+    while ((m = reDayMonth.exec(lineNorm))) {
+      if (spanOverlaps(m.index, m.index + m[0].length)) continue;
+      usedSpans.push([m.index, m.index + m[0].length]);
+      const day = Number(m[1]);
+      const mi = ALL_MONTHS_MAP[m[2].toLowerCase()];
+      const ctxPrefix = lineNorm.slice(Math.max(0, m.index - 22), m.index);
+      const y = m[3] ? Number(m[3]) : resolveInferredYear(mi, ctxPrefix);
+      pushCandidate(makeValidDate(y, mi, day), m.index, m[0]);
+    }
+
+    // 3. English Month-first: "December 25, 2026", "Dec 20-25", "Jan 15, 2027"
+    const reMonthFirst = new RegExp(`\\b(${MONTH_RE})\\s+(?:\\d{1,2}\\s*[-–—]\\s*)?(\\d{1,2})(?:st|nd|rd|th)?(?:\\s*,?\\s*(20\\d{2}))?\\b`, 'gi');
+    while ((m = reMonthFirst.exec(lineNorm))) {
+      if (spanOverlaps(m.index, m.index + m[0].length)) continue;
+      usedSpans.push([m.index, m.index + m[0].length]);
+      const mi = ALL_MONTHS_MAP[m[1].toLowerCase()];
+      const day = Number(m[2]);
+      const y = m[3] ? Number(m[3]) : resolveInferredYear(mi, '');
+      pushCandidate(makeValidDate(y, mi, day), m.index, m[0]);
+    }
+
+    // 4. ISO YYYY-MM-DD
+    const reIso = /\b(20\d{2})[-./](\d{1,2})[-./](\d{1,2})\b/g;
+    while ((m = reIso.exec(lineNorm))) {
+      usedSpans.push([m.index, m.index + m[0].length]);
+      pushCandidate(makeValidDate(Number(m[1]), Number(m[2]) - 1, Number(m[3])), m.index, m[0]);
+    }
+
+    // 5. Numeric DD.MM.YYYY or DD/MM/YYYY
+    const reNum = /\b(\d{1,2})[./](\d{1,2})[./](20\d{2})\b/g;
+    while ((m = reNum.exec(lineNorm))) {
+      if (spanOverlaps(m.index, m.index + m[0].length)) continue;
+      usedSpans.push([m.index, m.index + m[0].length]);
+      pushCandidate(makeValidDate(Number(m[3]), Number(m[2]) - 1, Number(m[1])), m.index, m[0]);
+    }
+
+    // 5b. Yilsiz qisqa DD.MM / DD/MM faqat deadline/event qatorida (vaqt HH:MM yoki foizlardan himoyalangan)
+    if (isDeadline || isEvent) {
+      const reShortNum = /\b(\d{1,2})[./](\d{1,2})(?:gacha|qadar|da)?\b/g;
+      while ((m = reShortNum.exec(lineNorm))) {
+        if (spanOverlaps(m.index, m.index + m[0].length)) continue;
+        const prevCh = lineNorm[m.index - 1] || '';
+        const nextCh = lineNorm[m.index + m[0].length] || '';
+        if (prevCh === ':' || nextCh === ':' || nextCh === '%') continue;
+        const dd = Number(m[1]);
+        const mm = Number(m[2]);
+        if (mm < 1 || mm > 12 || dd < 1 || dd > 31) continue;
+        const ctxPrefix = lineNorm.slice(Math.max(0, m.index - 22), m.index);
+        const y = resolveInferredYear(mm - 1, ctxPrefix);
+        pushCandidate(makeValidDate(y, mm - 1, dd), m.index, m[0]);
+      }
+    }
+
+    // 6. Relative dates on explicit deadline/event lines anchored to postedAt
+    if ((isDeadline || isEvent) && postedDay) {
+      if (/\bbugun\b/.test(lineNorm)) pushCandidate(new Date(postedDay.getTime()), 0, 'bugun');
+      if (/\bertaga\b/.test(lineNorm)) pushCandidate(new Date(postedDay.getTime() + 86400000), 0, 'ertaga');
+      if (/\bindinga\b/.test(lineNorm)) pushCandidate(new Date(postedDay.getTime() + 2 * 86400000), 0, 'indinga');
+      if (/\bkelasi\s+hafta\b/.test(lineNorm)) pushCandidate(new Date(postedDay.getTime() + 7 * 86400000), 0, 'kelasi hafta');
+      if (/\boy\s+(?:oxiri|yakuni)(?:gacha)?\b/.test(lineNorm)) {
+        const monthEnd = new Date(postedDay.getFullYear(), postedDay.getMonth() + 1, 0);
+        pushCandidate(monthEnd, 0, 'oy oxirigacha');
+      }
+    }
   }
-  const re2 = /\b(\d{1,2})[./](\d{1,2})[./](20\d{2})\b/g;
-  while ((m = re2.exec(cleanText))) {
-    const dt = new Date(Number(m[3]), Number(m[2]) - 1, Number(m[1]));
-    if (!Number.isNaN(dt.getTime())) found.push({ label: m[0], dt });
-  }
-  if (!found.length) return { found: false, expired: false, days: null, label: '' };
-  const future = found.filter((f) => f.dt >= today).sort((a, b) => a.dt - b.dt);
-  if (!future.length) return { found: true, expired: true, days: null, label: '' };
-  return { found: true, expired: false, days: Math.round((future[0].dt - today) / 86400000), label: future[0].label };
+
+  if (!candidates.length) return { found: false, expired: false, days: null, label: '', iso: '' };
+  const future = candidates.filter((c) => c.dt >= today);
+  if (!future.length) return { found: true, expired: true, days: null, label: '', iso: '' };
+
+  future.sort((a, b) => {
+    if (moduleId === 'events') {
+      const aRank = a.tier === 2 ? 2 : a.tier === 1 ? 1 : 0;
+      const bRank = b.tier === 2 ? 2 : b.tier === 1 ? 1 : 0;
+      if (bRank !== aRank) return bRank - aRank;
+    } else {
+      if (a.tier !== b.tier) return a.tier - b.tier;
+    }
+    if (b.score !== a.score) return b.score - a.score;
+    return a.dt - b.dt;
+  });
+
+  const best = future[0];
+  return {
+    found: true,
+    expired: false,
+    days: Math.round((best.dt - today) / 86400000),
+    label: best.label,
+    iso: best.iso,
+  };
 }
 
 function classifyPost(text, handle, channelTitle, messageId, enabled, forcedModule, suffix = '', postedAt = 0) {
@@ -4211,7 +4906,7 @@ function classifyPost(text, handle, channelTitle, messageId, enabled, forcedModu
   // Tabrik, g'oliblar e'loni va mukofotlash postlarini barcha bo'limlarda QAT'IY rad etamiz!
   if (CONGRATS_OR_WINNER_RE.test(lower)) return null;
 
-  const d = findFutureDate(clean);
+  const d = extractBestPostDate(clean, best, postedAt);
   if (d.expired) return null; // postdagi barcha sanalar o'tib ketgan
 
   const hasUpcomingCta = UPCOMING_CTA_RE.test(lower);
@@ -4224,20 +4919,15 @@ function classifyPost(text, handle, channelTitle, messageId, enabled, forcedModu
     if (!explicitCompTerm && !hasParticipationCta) return null;
   }
   if (!d.found) {
-    // Kelajak sanasi ko'rsatilmagan bo'lsa, faqat aniq kelgusi e'lon / ochiq qabul chaqiruvi bo'lsagina qoldiramiz
+    // Kelajak sanasi ko'rsatilmagan bo'lsa, faqat aniq kelgusi e'lon / ochiq qabul chaqiruvi bo'lsagina (va 21 kundan eski bo'lmasa) qoldiramiz
     if (!forcedModule && !hasUpcomingCta) return null;
+    if (!forcedModule && postedAt > 0 && Date.now() / 1000 - postedAt > 21 * 86400) return null;
   }
 
   const lines = meaningfulLines.length > 0 ? meaningfulLines : rawLines;
-  const cleanLine = (s) => s.replace(/^[^\p{L}\p{N}«"“]+/u, '').replace(/#\S+/g, '').replace(/https?:\/\/\S+/g, '').trim();
-  const cleanedLines = lines.map(cleanLine).filter(Boolean);
-  let titleIdx = 0;
-  if (cleanedLines.length > 1 && GENERIC_HEADER_RE.test(normalizeUzbekTextForClassifier(cleanedLines[0]))) {
-    titleIdx = 1;
-  }
-  const title = (cleanedLines[titleIdx] || cleanedLines[0] || 'E’lon').slice(0, 110);
+  const { title, titleIdx, cleanedLines } = extractCleanPostTitle(lines);
   const insightLines = cleanedLines.filter((_, idx) => idx !== titleIdx);
-  const insight = insightLines.join(' ').slice(0, 130);
+  const insight = insightLines.join(' ').slice(0, 140);
   const url = (clean.match(/https?:\/\/\S+/) || [])[0] || '';
   const pick = (re) => ((scoringText.match(re) || clean.match(re) || [])[1] || '').trim();
   const organizer = pick(/(?:Tashkilotchi|Muassasa|OTM)\s*[:\-–]\s*([^\n]+)/i) || channelTitle;
@@ -4247,8 +4937,10 @@ function classifyPost(text, handle, channelTitle, messageId, enabled, forcedModu
     moduleId: best,
     title,
     insight,
+    topics: detectPostTopics(lower, best),
     daysRemaining: d.days,
     deadlineFormatted: d.label,
+    deadlineIso: d.iso || '',
     channelHandle: handle,
     channelTitle,
     registrationLink: url,
@@ -4295,10 +4987,26 @@ function classifyPost(text, handle, channelTitle, messageId, enabled, forcedModu
     };
   }
   if (best === 'scholarships') {
+    const pickedCountry = pick(/(?:Davlat|Mamlakat)\s*[:\-–]\s*([^\n]+)/i);
+    const inferredCountry = pickedCountry || (
+      /\b(aqsh|usa|america|fulbright|hansen|techgirls)\b/i.test(lower) ? 'AQSH' :
+      /\b(germaniya|germany|daad)\b/i.test(lower) ? 'Germaniya' :
+      /\b(koreya|korea|gks|koica)\b/i.test(lower) ? 'Janubiy Koreya' :
+      /\b(yaponiya|japan|mext|jica)\b/i.test(lower) ? 'Yaponiya' :
+      /\b(angliya|britaniya|chevening|oxford|cambridge)\b/i.test(lower) ? 'Buyuk Britaniya' :
+      /\b(vengriya|hungary|hungaricum)\b/i.test(lower) ? 'Vengriya' :
+      /\b(turkiya|turkey|turkiye)\b/i.test(lower) ? 'Turkiya' :
+      /\b(xitoy|china|csc)\b/i.test(lower) ? 'Xitoy' :
+      /\b(italiya|italy)\b/i.test(lower) ? 'Italiya' :
+      /\b(polsha|poland)\b/i.test(lower) ? 'Polsha' :
+      /\b(yevropa|evropa|europe|erasmus)\b/i.test(lower) ? 'Yevropa' :
+      /\b(qozog'?iston|kazakhstan)\b/i.test(lower) ? 'Qozog‘iston' :
+      /\b(baa|dubay|dubai|uae)\b/i.test(lower) ? 'BAA' : ''
+    );
     return {
       ...base,
       programType: /exchange|almashinuv/i.test(lower) ? 'Exchange' : /grant|fellowship/i.test(lower) ? 'Grant' : 'Stipendiya',
-      country: pick(/(?:Davlat|Mamlakat)\s*[:\-–]\s*([^\n]+)/i),
+      country: inferredCountry,
       stipendAmount: pick(/(?:Stipendiya|Grant)\s*[:\-–]\s*([^\n]+)/i) || (/fully funded|to['‘’ʻ]?liq qoplan|to['‘’ʻ]?liq moliyalashtiril/i.test(lower) ? 'To‘liq qoplanadi' : ''),
       requirements: pick(/(?:Talablar)\s*[:\-–]\s*([^\n]+)/i),
     };
@@ -4312,12 +5020,17 @@ function classifyPost(text, handle, channelTitle, messageId, enabled, forcedModu
     : isHack
     ? 'Respublika bosqichi'
     : 'Universitet bosqichi';
+  const pickedPrize = pick(/(?:Mukofot|Sovrin|Pul mukofoti)\s*[:\-–]\s*([^\n]+)/i);
+  const inferredPrizeMatch = !pickedPrize
+    ? clean.match(/(?:mukofot|sovrin|jamg['‘’ʻ]?arma|prize|yutuq)[^\n]{0,28}?(\d[\d\s.,]{0,12}\s*(?:mln|million|ming|mlrd|usd|\$|yevro|eur|so['‘’ʻ]?m))/i) ||
+      clean.match(/(\$\s*\d[\d\s.,]{1,10}|\d[\d\s.,]{0,10}\s*(?:mln|million|mlrd)\s*(?:so['‘’ʻ]?m|usd|dollar))/i)
+    : null;
   return {
     ...base,
     compType: isHack ? 'Hackathon' : isOlymp ? 'Olimpiada' : 'Tanlov',
     category: isHack ? 'Hackathon' : isOlymp ? 'Olimpiada' : 'Tanlov',
     currentStage: stage,
-    prizePool: pick(/(?:Mukofot|Sovrin|Pul mukofoti)\s*[:\-–]\s*([^\n]+)/i),
+    prizePool: pickedPrize || (inferredPrizeMatch ? inferredPrizeMatch[1].trim() : ''),
     stageOrder: pick(/(?:Bosqichlar)\s*[:\-–]\s*([^\n]+)/i),
     requiredDocs: pick(/(?:Hujjatlar)\s*[:\-–]\s*([^\n]+)/i),
   };
@@ -4606,6 +5319,73 @@ async function checkAndDispatchDueReminders() {
   } catch {}
 }
 
+async function autoRefreshAdminSharedFeed() {
+  try {
+    const db = loadAllUsersDb();
+    const adminKey = `tg_${ADMIN_TELEGRAM_ID}`;
+    const adminRec =
+      db.users?.[adminKey] ||
+      Object.values(db.users || {}).find(
+        (u) => u && u.sessionString && !isDemoTokenOrRecord(u.sessionString, u) && String(u.session?.telegramId || '') === ADMIN_TELEGRAM_ID
+      );
+    if (!adminRec || !adminRec.sessionString) return;
+
+    const client = await getOrRestoreAuthenticatedClient(adminRec.userKey || adminKey, adminRec.clientSecret || '', adminRec.sessionString, adminRec.session);
+    if (!client) return;
+    const g = await getGramJs();
+    const fd = await fetchFolderData(client, false, adminRec.userKey || adminKey);
+    const targets = [...(fd.dialogs || [])].sort((a, b) => Number(b.isChannel) - Number(a.isChannel));
+    const selected = Array.isArray(adminRec.selectedFolderIds) && adminRec.selectedFolderIds.length > 0 ? adminRec.selectedFolderIds : ['all'];
+    const enabled = { events: true, conferences: true, volunteering: true, scholarships: true, competitions: true };
+    const all = [];
+    const seen = new Set();
+    let cursor = 0;
+    const CONCURRENCY = Math.min(6, Math.max(1, targets.length));
+
+    const worker = async () => {
+      while (true) {
+        const idx = cursor++;
+        if (idx >= targets.length) break;
+        const dlg = targets[idx];
+        const ent = dlg.entity;
+        const handle = ent?.username || `c/${String(dlg.id ?? '')}`;
+        const title = dlg.title || ent?.title || handle;
+        try {
+          const msgs = g?.Api?.messages?.GetHistory
+            ? (await client.invoke(new g.Api.messages.GetHistory({ peer: ent, offsetId: 0, offsetDate: 0, addOffset: 0, limit: dlg.isChannel ? 30 : 18, maxId: 0, minId: 0, hash: 0 })))?.messages || []
+            : await client.getMessages(ent, { limit: dlg.isChannel ? 30 : 18 });
+          for (const m of msgs) {
+            const txt = m?.message;
+            if (!txt || txt.length < 30) continue;
+            const items = extractInsights(txt, handle, title, m.id, enabled, m.date || 0);
+            for (const it of items) {
+              if (!seen.has(it.id)) {
+                seen.add(it.id);
+                all.push(it);
+              }
+            }
+          }
+        } catch {}
+      }
+    };
+
+    await Promise.all(Array.from({ length: CONCURRENCY }, () => worker()));
+    const freshRec = loadUserSession(adminRec.userKey || adminKey, adminRec.clientSecret || '', adminRec.sessionString);
+    if (freshRec) {
+      saveUserSession(adminRec.userKey || adminKey, {
+        ...freshRec,
+        folders: fd.dialogs.length > 0 ? publicFolders(fd) : freshRec.folders || [],
+        chats: fd.chats.length > 0 ? fd.chats : freshRec.chats || [],
+        selectedFolderIds: selected,
+        insights: all.length > 0 ? all : freshRec.insights || [],
+      });
+      console.log(`🔄 [Avto Yangilash] Umumiy baza yangilandi: ${all.length} ta e'lon (${targets.length} chat).`);
+    }
+  } catch (e) {
+    console.log('Auto refresh note:', e?.message || e);
+  }
+}
+
 const PORT = Number(process.env.PORT || 4000);
 const server = http.createServer(handleRequest);
 
@@ -4615,10 +5395,11 @@ server.listen(PORT, '0.0.0.0', async () => {
   console.log(`\n==================================================================`);
   console.log(`  🖥  acc.asis — SERVER ISHGA TUSHDI (8x Parallel Turbo MTProto)`);
   console.log(`  • Manzil : http://localhost:${PORT}`);
-  console.log(`  • Demo   : ${DEMO_PHONE_DISPLAY} | 2FA: ${DEMO_PASSWORD}`);
+  console.log(`  • Admin  : ID ${ADMIN_TELEGRAM_ID} (Umumiy Ochiq Oqim)`);
   console.log(`==================================================================\n`);
   if (!process.env.DISABLE_BOT_POLLING) {
     pollTelegramBot();
   }
   setInterval(checkAndDispatchDueReminders, 15 * 60 * 1000);
+  setInterval(autoRefreshAdminSharedFeed, 30 * 60 * 1000);
 });
