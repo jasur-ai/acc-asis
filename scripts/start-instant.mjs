@@ -54,6 +54,39 @@ if (fs.existsSync(newWelcomeImg)) {
 }
 
 // Multi-User Isolated Session Store + Permanent All-Time User Registry + Admin Telemetry (Admin ID: 8004724563)
+function defaultAnalyticsState() {
+  return {
+    totalAppOpens: 0,
+    totalPostClicks: 0,
+    totalSearches: 0,
+    moduleEngagement: { events: 0, conferences: 0, volunteering: 0, scholarships: 0, competitions: 0 },
+    channelClicks: {},
+    postClicks: {},
+    searchTerms: {},
+  };
+}
+
+function sanitizeAnalyticsState(raw) {
+  const def = defaultAnalyticsState();
+  if (!raw || typeof raw !== 'object') return def;
+  const me = raw.moduleEngagement && typeof raw.moduleEngagement === 'object' ? raw.moduleEngagement : {};
+  return {
+    totalAppOpens: Number(raw.totalAppOpens || 0),
+    totalPostClicks: Number(raw.totalPostClicks || 0),
+    totalSearches: Number(raw.totalSearches || 0),
+    moduleEngagement: {
+      events: Number(me.events || 0),
+      conferences: Number(me.conferences || 0),
+      volunteering: Number(me.volunteering || 0),
+      scholarships: Number(me.scholarships || 0),
+      competitions: Number(me.competitions || 0),
+    },
+    channelClicks: raw.channelClicks && typeof raw.channelClicks === 'object' ? raw.channelClicks : {},
+    postClicks: raw.postClicks && typeof raw.postClicks === 'object' ? raw.postClicks : {},
+    searchTerms: raw.searchTerms && typeof raw.searchTerms === 'object' ? raw.searchTerms : {},
+  };
+}
+
 function loadAllUsersDb() {
   if (!fs.existsSync(USERS_DB_FILE)) {
     return {
@@ -62,6 +95,7 @@ function loadAllUsersDb() {
       userRegistry: {},
       dailyActivity: {},
       allTimeTotals: { scans: 0, messagesRead: 0, insightsFound: 0 },
+      analytics: defaultAnalyticsState(),
       contactThreads: {},
       contactTelegramMap: {},
       botContactPending: {},
@@ -84,6 +118,7 @@ function loadAllUsersDb() {
               insightsFound: Number(parsed.allTimeTotals.insightsFound || 0),
             }
           : { scans: 0, messagesRead: 0, insightsFound: 0 },
+      analytics: sanitizeAnalyticsState(parsed?.analytics),
       contactThreads: parsed && typeof parsed.contactThreads === 'object' ? parsed.contactThreads : {},
       contactTelegramMap: parsed && typeof parsed.contactTelegramMap === 'object' ? parsed.contactTelegramMap : {},
       botContactPending: parsed && typeof parsed.botContactPending === 'object' ? parsed.botContactPending : {},
@@ -98,6 +133,7 @@ function loadAllUsersDb() {
       userRegistry: {},
       dailyActivity: {},
       allTimeTotals: { scans: 0, messagesRead: 0, insightsFound: 0 },
+      analytics: defaultAnalyticsState(),
       contactThreads: {},
       contactTelegramMap: {},
       botContactPending: {},
@@ -224,6 +260,58 @@ function scheduleR2DbSync(db) {
   } catch {}
 }
 
+function mergeAnalyticsStates(remoteRaw, localRaw) {
+  const rem = sanitizeAnalyticsState(remoteRaw);
+  const loc = sanitizeAnalyticsState(localRaw);
+  const mergeMap = (rMap, lMap, valFn) => {
+    const out = { ...(rMap || {}) };
+    for (const [k, lv] of Object.entries(lMap || {})) {
+      out[k] = valFn(out[k], lv);
+    }
+    return out;
+  };
+  const me = {};
+  for (const mk of ['events', 'conferences', 'volunteering', 'scholarships', 'competitions']) {
+    me[mk] = Math.max(Number(rem.moduleEngagement[mk] || 0), Number(loc.moduleEngagement[mk] || 0));
+  }
+  return {
+    totalAppOpens: Math.max(rem.totalAppOpens, loc.totalAppOpens),
+    totalPostClicks: Math.max(rem.totalPostClicks, loc.totalPostClicks),
+    totalSearches: Math.max(rem.totalSearches, loc.totalSearches),
+    moduleEngagement: me,
+    channelClicks: mergeMap(rem.channelClicks, loc.channelClicks, (a, b) => {
+      if (!a) return b;
+      const u = Array.from(new Set([...(a.uniqueUsers || []), ...(b?.uniqueUsers || [])])).slice(0, 500);
+      return {
+        handle: b?.handle || a.handle || '',
+        title: b?.title || a.title || '',
+        clicks: Math.max(Number(a.clicks || 0), Number(b?.clicks || 0)),
+        uniqueUsers: u,
+        lastAt: Math.max(Number(a.lastAt || 0), Number(b?.lastAt || 0)),
+      };
+    }),
+    postClicks: mergeMap(rem.postClicks, loc.postClicks, (a, b) => {
+      if (!a) return b;
+      return {
+        id: b?.id || a.id || '',
+        title: b?.title || a.title || '',
+        channelHandle: b?.channelHandle || a.channelHandle || '',
+        moduleId: b?.moduleId || a.moduleId || '',
+        clicks: Math.max(Number(a.clicks || 0), Number(b?.clicks || 0)),
+        lastAt: Math.max(Number(a.lastAt || 0), Number(b?.lastAt || 0)),
+      };
+    }),
+    searchTerms: mergeMap(rem.searchTerms, loc.searchTerms, (a, b) => {
+      if (!a) return b;
+      return {
+        term: b?.term || a.term || '',
+        count: Math.max(Number(a.count || 0), Number(b?.count || 0)),
+        lastAt: Math.max(Number(a.lastAt || 0), Number(b?.lastAt || 0)),
+      };
+    }),
+  };
+}
+
 async function hydrateUsersDbFromR2() {
   if (!getR2Config().enabled) return false;
   try {
@@ -242,6 +330,7 @@ async function hydrateUsersDbFromR2() {
         messagesRead: Math.max(Number(remote.allTimeTotals?.messagesRead || 0), Number(local.allTimeTotals?.messagesRead || 0)),
         insightsFound: Math.max(Number(remote.allTimeTotals?.insightsFound || 0), Number(local.allTimeTotals?.insightsFound || 0)),
       },
+      analytics: mergeAnalyticsStates(remote.analytics, local.analytics),
       contactThreads: mergeDbObjectsByTimestamp(remote.contactThreads, local.contactThreads, ['updatedAt']),
       contactTelegramMap: { ...(remote.contactTelegramMap || {}), ...(local.contactTelegramMap || {}) },
       botContactPending: { ...(remote.botContactPending || {}), ...(local.botContactPending || {}) },
@@ -727,6 +816,27 @@ function upsertUserRegistry(db, patch = {}) {
         hasUsedBot: Boolean(prev.hasUsedBot || aliasRec.hasUsedBot),
         hasUsedMiniApp: Boolean(prev.hasUsedMiniApp || aliasRec.hasUsedMiniApp),
         botStartsCount: Math.max(prev.botStartsCount || 0, aliasRec.botStartsCount || 0),
+        appOpensCount: (prev.appOpensCount || 0) + (aliasRec.appOpensCount || 0),
+        postClicksCount: (prev.postClicksCount || 0) + (aliasRec.postClicksCount || 0),
+        searchesCount: (prev.searchesCount || 0) + (aliasRec.searchesCount || 0),
+        moduleClicks: (() => {
+          const out = { events: 0, conferences: 0, volunteering: 0, scholarships: 0, competitions: 0 };
+          for (const mk of Object.keys(out)) {
+            out[mk] = Number(prev.moduleClicks?.[mk] || 0) + Number(aliasRec.moduleClicks?.[mk] || 0);
+          }
+          return out;
+        })(),
+        channelClicks: (() => {
+          const out = { ...(aliasRec.channelClicks || {}) };
+          for (const [ck, cv] of Object.entries(prev.channelClicks || {})) {
+            const existing = out[ck];
+            out[ck] = existing
+              ? { title: cv?.title || existing.title || ck, count: Number(existing.count || 0) + Number(cv?.count || 0), lastAt: Math.max(Number(existing.lastAt || 0), Number(cv?.lastAt || 0)) }
+              : cv;
+          }
+          return out;
+        })(),
+        recentSearches: Array.from(new Set([...(prev.recentSearches || []), ...(aliasRec.recentSearches || [])])).slice(0, 10),
         totalScans: (prev.totalScans || 0) + (aliasRec.totalScans || 0),
         totalMessagesRead: (prev.totalMessagesRead || 0) + (aliasRec.totalMessagesRead || 0),
         totalInsightsFound: Math.max(prev.totalInsightsFound || 0, aliasRec.totalInsightsFound || 0),
@@ -768,6 +878,18 @@ function upsertUserRegistry(db, patch = {}) {
     hasUsedMiniApp: Boolean(prev.hasUsedMiniApp || patch.hasUsedMiniApp),
     authStatus: nextStatus,
     botStartsCount: Number(prev.botStartsCount || 0) + Number(patch.incBotStarts || 0),
+    appOpensCount: Number(prev.appOpensCount || 0) + Number(patch.incAppOpens || 0),
+    postClicksCount: Number(prev.postClicksCount || 0) + Number(patch.incPostClicks || 0),
+    searchesCount: Number(prev.searchesCount || 0) + Number(patch.incSearches || 0),
+    moduleClicks: {
+      events: Number(prev.moduleClicks?.events || 0),
+      conferences: Number(prev.moduleClicks?.conferences || 0),
+      volunteering: Number(prev.moduleClicks?.volunteering || 0),
+      scholarships: Number(prev.moduleClicks?.scholarships || 0),
+      competitions: Number(prev.moduleClicks?.competitions || 0),
+    },
+    channelClicks: prev.channelClicks && typeof prev.channelClicks === 'object' ? prev.channelClicks : {},
+    recentSearches: Array.isArray(prev.recentSearches) ? prev.recentSearches.slice(0, 10) : [],
     channelsCount: patch.channelsCount !== undefined ? Math.max(Number(patch.channelsCount || 0), 0) : Number(prev.channelsCount || 0),
     foldersCount: patch.foldersCount !== undefined ? Math.max(Number(patch.foldersCount || 0), 0) : Number(prev.foldersCount || 0),
     insightsCount: patch.insightsCount !== undefined ? Number(patch.insightsCount || 0) : Number(prev.insightsCount || 0),
@@ -783,6 +905,169 @@ function upsertUserRegistry(db, patch = {}) {
   };
 
   return db.userRegistry[canonKey];
+}
+
+function recordAnalyticsEvent(db, ev = {}) {
+  if (!db) return null;
+  if (!db.analytics) db.analytics = defaultAnalyticsState();
+  if (!db.dailyActivity) db.dailyActivity = {};
+
+  const type = String(ev.type || '').trim();
+  if (!type) return null;
+  const now = Date.now();
+  const regEntry = upsertUserRegistry(db, {
+    userKey: ev.userKey || '',
+    telegramId: ev.telegramId || '',
+    firstName: ev.firstName || '',
+    username: ev.username || '',
+    hasUsedMiniApp: true,
+    incAppOpens: type === 'app_open' ? 1 : 0,
+    incPostClicks: type === 'post_click' ? 1 : 0,
+    incSearches: type === 'search' ? 1 : 0,
+    ...(ev.savedRemindersCount !== undefined ? { savedRemindersCount: Number(ev.savedRemindersCount || 0) } : {}),
+    lastSeenAt: now,
+  });
+
+  const actorKey = regEntry?.canonicalId || String(ev.userKey || 'anon');
+  const tk = todayKey();
+  const dayRec = db.dailyActivity[tk] || {
+    scans: 0,
+    messagesRead: 0,
+    insightsFound: 0,
+    appOpens: 0,
+    postClicks: 0,
+    searches: 0,
+    activeUserKeys: [],
+  };
+  if (!Array.isArray(dayRec.activeUserKeys)) dayRec.activeUserKeys = [];
+  if (actorKey && !dayRec.activeUserKeys.includes(actorKey)) {
+    dayRec.activeUserKeys.push(actorKey);
+  }
+
+  const modId = String(ev.moduleId || '').trim();
+  const validMod = ['events', 'conferences', 'volunteering', 'scholarships', 'competitions'].includes(modId);
+
+  if (type === 'app_open') {
+    db.analytics.totalAppOpens = Number(db.analytics.totalAppOpens || 0) + 1;
+    dayRec.appOpens = Number(dayRec.appOpens || 0) + 1;
+  } else if (type === 'tab_view' && validMod) {
+    db.analytics.moduleEngagement[modId] = Number(db.analytics.moduleEngagement[modId] || 0) + 1;
+    if (regEntry) {
+      regEntry.moduleClicks[modId] = Number(regEntry.moduleClicks[modId] || 0) + 1;
+    }
+  } else if (type === 'post_click') {
+    db.analytics.totalPostClicks = Number(db.analytics.totalPostClicks || 0) + 1;
+    dayRec.postClicks = Number(dayRec.postClicks || 0) + 1;
+    if (validMod) {
+      db.analytics.moduleEngagement[modId] = Number(db.analytics.moduleEngagement[modId] || 0) + 2;
+      if (regEntry) {
+        regEntry.moduleClicks[modId] = Number(regEntry.moduleClicks[modId] || 0) + 2;
+      }
+    }
+
+    const chHandle = String(ev.channelHandle || '').replace(/^@/, '').trim().slice(0, 80);
+    const chTitle = String(ev.channelTitle || chHandle || '').trim().slice(0, 120);
+    if (chHandle) {
+      const prevCh = db.analytics.channelClicks[chHandle] || {
+        handle: chHandle,
+        title: chTitle || chHandle,
+        clicks: 0,
+        uniqueUsers: [],
+        lastAt: now,
+      };
+      const uSet = new Set(Array.isArray(prevCh.uniqueUsers) ? prevCh.uniqueUsers : []);
+      if (actorKey) uSet.add(actorKey);
+      db.analytics.channelClicks[chHandle] = {
+        handle: chHandle,
+        title: chTitle || prevCh.title || chHandle,
+        clicks: Number(prevCh.clicks || 0) + 1,
+        uniqueUsers: Array.from(uSet).slice(-500),
+        lastAt: now,
+      };
+      const chKeys = Object.keys(db.analytics.channelClicks);
+      if (chKeys.length > 140) {
+        chKeys
+          .sort((a, b) => Number(db.analytics.channelClicks[b]?.clicks || 0) - Number(db.analytics.channelClicks[a]?.clicks || 0))
+          .slice(120)
+          .forEach((oldK) => delete db.analytics.channelClicks[oldK]);
+      }
+
+      if (regEntry) {
+        const prevUserCh = regEntry.channelClicks[chHandle] || { title: chTitle || chHandle, count: 0, lastAt: now };
+        regEntry.channelClicks[chHandle] = {
+          title: chTitle || prevUserCh.title || chHandle,
+          count: Number(prevUserCh.count || 0) + 1,
+          lastAt: now,
+        };
+        const uChKeys = Object.keys(regEntry.channelClicks);
+        if (uChKeys.length > 35) {
+          uChKeys
+            .sort((a, b) => Number(regEntry.channelClicks[b]?.count || 0) - Number(regEntry.channelClicks[a]?.count || 0))
+            .slice(30)
+            .forEach((oldK) => delete regEntry.channelClicks[oldK]);
+        }
+      }
+    }
+
+    const itemId = String(ev.itemId || '').trim().slice(0, 120);
+    const postTitle = String(ev.title || '').trim().slice(0, 140);
+    if (itemId && postTitle) {
+      const prevPost = db.analytics.postClicks[itemId] || {
+        id: itemId,
+        title: postTitle,
+        channelHandle: chHandle,
+        moduleId: validMod ? modId : '',
+        clicks: 0,
+        lastAt: now,
+      };
+      db.analytics.postClicks[itemId] = {
+        ...prevPost,
+        title: postTitle,
+        channelHandle: chHandle || prevPost.channelHandle,
+        moduleId: (validMod ? modId : prevPost.moduleId) || '',
+        clicks: Number(prevPost.clicks || 0) + 1,
+        lastAt: now,
+      };
+      const pKeys = Object.keys(db.analytics.postClicks);
+      if (pKeys.length > 80) {
+        pKeys
+          .sort((a, b) => Number(db.analytics.postClicks[b]?.clicks || 0) - Number(db.analytics.postClicks[a]?.clicks || 0))
+          .slice(60)
+          .forEach((oldK) => delete db.analytics.postClicks[oldK]);
+      }
+    }
+  } else if (type === 'search') {
+    const qClean = String(ev.query || '').replace(/\s+/g, ' ').trim().slice(0, 60);
+    if (qClean.length >= 2) {
+      const qKey = qClean.toLowerCase();
+      db.analytics.totalSearches = Number(db.analytics.totalSearches || 0) + 1;
+      dayRec.searches = Number(dayRec.searches || 0) + 1;
+      const prevTerm = db.analytics.searchTerms[qKey] || { term: qClean, count: 0, lastAt: now };
+      db.analytics.searchTerms[qKey] = {
+        term: prevTerm.term || qClean,
+        count: Number(prevTerm.count || 0) + 1,
+        lastAt: now,
+      };
+      const tKeys = Object.keys(db.analytics.searchTerms);
+      if (tKeys.length > 100) {
+        tKeys
+          .sort((a, b) => Number(db.analytics.searchTerms[b]?.count || 0) - Number(db.analytics.searchTerms[a]?.count || 0))
+          .slice(80)
+          .forEach((oldK) => delete db.analytics.searchTerms[oldK]);
+      }
+      if (regEntry) {
+        regEntry.recentSearches = [qClean, ...(regEntry.recentSearches || []).filter((x) => x.toLowerCase() !== qKey)].slice(0, 10);
+      }
+    }
+  } else if (type === 'reminder_save' && validMod) {
+    db.analytics.moduleEngagement[modId] = Number(db.analytics.moduleEngagement[modId] || 0) + 2;
+    if (regEntry) {
+      regEntry.moduleClicks[modId] = Number(regEntry.moduleClicks[modId] || 0) + 2;
+    }
+  }
+
+  db.dailyActivity[tk] = dayRec;
+  return regEntry;
 }
 
 function recordBotVisitor(fromUser) {
@@ -1787,12 +2072,12 @@ function buildReleaseV001Caption() {
     `<b>acc.asis v0.0.1 — Yangi Ochiq Talqin!</b>`,
     ``,
     `• <b>Akkaunt ulash shart emas:</b> Endi telefon raqam, SMS kod va 2FA parolsiz darhol foydalanasiz.`,
-    `• <b>Aniq Deadline va O‘tadigan kun:</b> Qabul muddati hamda tadbir sanasi alohida ajratiladi.`,
-    `• <b>Aqlli Qidiruv va Filtr:</b> Mavzu, muddat, bepul/onlayn shartlari va sana bo‘yicha tezkor qidiruv.`,
+    `• <b>Aniq Deadline va O‘tadigan kun:</b> Qabul muddati hamda tadbir sanasi alohida ko‘rsatiladi.`,
+    `• <b>Aqlli Qidiruv va Filtr:</b> Mavzu, muddat, bepul/onlayn shartlari va sana bo‘yicha tezkor saralash.`,
     `• <b>Shaxsiy Profil va Kalendar:</b> Kerakli papka/yo‘nalishlar har kimda o‘zi uchun saqlanadi, eslatmalar botga keladi.`,
-    `• <b>Tavsiya bo‘limi:</b> Foydali kanal yoki guruhlarni ilovadan to‘g‘ridan-to‘g‘ri taklif qiling.`,
+    `• <b>Tavsiya va Murojaat:</b> Foydali kanallarni <b>Tavsiya</b>dan taklif qiling; taklif, savol yoki xatolik bo‘lsa, <b>Profil -&gt; Aloqa</b> yoki /contact orqali to‘g‘ridan-to‘g‘ri muallifga yozing.`,
     ``,
-    `Pastdagi tugma orqali Mini Appni ochib ko‘ring.`,
+    `Pastdagi tugma orqali Mini Appni ochib sinab ko‘ring.`,
   ].join('\n');
 }
 
@@ -3925,6 +4210,8 @@ async function handleRequest(req, res) {
         upsertUserRegistry(pubDb, {
           userKey,
           telegramId: tgIdPub,
+          firstName: body?.firstName || '',
+          username: body?.username || '',
           hasUsedMiniApp: true,
           authStatus: 'public_viewer',
           lastSeenAt: Date.now(),
@@ -4175,6 +4462,11 @@ async function handleRequest(req, res) {
     let miniAppUsersCount = 0;
     let botOnlyUsersCount = 0;
     let loggedOutCount = 0;
+    let sumAppOpens = 0;
+    let sumBotStarts = 0;
+    let sumPostClicks = 0;
+    let sumSearches = 0;
+    let sumSavedReminders = 0;
 
     const moduleCounts = {
       events: 0,
@@ -4189,6 +4481,20 @@ async function handleRequest(req, res) {
       volunteering: 0,
       scholarships: 0,
       competitions: 0,
+    };
+    const moduleEngagementMap = {
+      events: Number(db.analytics?.moduleEngagement?.events || 0),
+      conferences: Number(db.analytics?.moduleEngagement?.conferences || 0),
+      volunteering: Number(db.analytics?.moduleEngagement?.volunteering || 0),
+      scholarships: Number(db.analytics?.moduleEngagement?.scholarships || 0),
+      competitions: Number(db.analytics?.moduleEngagement?.competitions || 0),
+    };
+    const MODULE_LABELS = {
+      events: 'Tadbirlar',
+      conferences: 'Ilmiy & Maqola',
+      volunteering: 'Volontyorlik',
+      scholarships: 'Stipendiya & Exchange',
+      competitions: 'Musobaqa & Tanlov',
     };
     const channelStatsMap = new Map();
 
@@ -4210,16 +4516,6 @@ async function handleRequest(req, res) {
 
       const ins = Array.isArray(u.insights) ? u.insights : [];
       totalInsightsFound += ins.length;
-      const em = u.enabledModules || {
-        events: true,
-        conferences: true,
-        volunteering: true,
-        scholarships: true,
-        competitions: true,
-      };
-      for (const k of Object.keys(moduleEnabledByUsers)) {
-        if (em[k]) moduleEnabledByUsers[k]++;
-      }
       for (const item of ins) {
         if (item?.moduleId && moduleCounts[item.moduleId] !== undefined) {
           moduleCounts[item.moduleId]++;
@@ -4259,8 +4555,52 @@ async function handleRequest(req, res) {
         const hasBot = Boolean(reg.hasUsedBot || bv);
         const hasMiniApp = Boolean(reg.hasUsedMiniApp || activeRec);
         const botStartsCount = Math.max(Number(reg.botStartsCount || 0), Number(bv?.startsCount || 0));
+        const appOpensCount = Number(reg.appOpensCount || (hasMiniApp ? 1 : 0));
+        const postClicksCount = Number(reg.postClicksCount || 0);
+        const searchesCount = Number(reg.searchesCount || 0);
+        const totalVisits = appOpensCount + botStartsCount;
+        const savedRemindersCount = Math.max(
+          Array.isArray(activeRec?.savedReminders) ? activeRec.savedReminders.length : 0,
+          Number(reg.savedRemindersCount || 0)
+        );
         const authStatus = activeRec ? 'connected' : reg.authStatus || (hasBot ? 'bot_only' : 'logged_out');
         const sourceLabel = hasBot && hasMiniApp ? 'Bot + Mini App' : hasMiniApp ? 'Mini App' : 'Faqat Bot';
+
+        const em = sanitizeEnabledModules(reg.savedPrefs?.enabledModules || activeRec?.enabledModules) || {
+          events: true,
+          conferences: true,
+          volunteering: true,
+          scholarships: true,
+          competitions: true,
+        };
+        if (hasMiniApp) {
+          for (const mk of Object.keys(moduleEnabledByUsers)) {
+            if (em[mk]) moduleEnabledByUsers[mk]++;
+          }
+        }
+        const enabledModulesList = Object.keys(MODULE_LABELS).filter((mk) => em[mk]).map((mk) => MODULE_LABELS[mk]);
+
+        const modClicksObj = {};
+        let topModId = '';
+        let topModCount = 0;
+        for (const mk of Object.keys(MODULE_LABELS)) {
+          const val = Number(reg.moduleClicks?.[mk] || 0);
+          modClicksObj[mk] = val;
+          if (val > topModCount) {
+            topModCount = val;
+            topModId = mk;
+          }
+        }
+
+        const userTopChannels = Object.entries(reg.channelClicks || {})
+          .map(([handle, info]) => ({
+            handle,
+            title: info?.title || handle,
+            count: Number(info?.count || 0),
+          }))
+          .filter((x) => x.count > 0)
+          .sort((a, b) => b.count - a.count)
+          .slice(0, 5);
 
         if (isOnline) onlineSessionsCount++;
         if (authStatus === 'connected') connectedActiveCount++;
@@ -4270,6 +4610,11 @@ async function handleRequest(req, res) {
         if (now - lastSeenAt <= 86400 * 1000) active24hUsers++;
         if (now - lastSeenAt <= 7 * 86400 * 1000) active7dUsers++;
 
+        sumAppOpens += appOpensCount;
+        sumBotStarts += botStartsCount;
+        sumPostClicks += postClicksCount;
+        sumSearches += searchesCount;
+        sumSavedReminders += savedRemindersCount;
         totalChannels += chCount;
         totalMessagesScanned += msgCount;
         totalScansRun += scansCount;
@@ -4295,7 +4640,16 @@ async function handleRequest(req, res) {
           insightsCount: insCount,
           scansCount,
           botStartsCount,
-          savedRemindersCount: Array.isArray(activeRec?.savedReminders) ? activeRec.savedReminders.length : Number(reg.savedRemindersCount || 0),
+          appOpensCount,
+          totalVisits,
+          postClicksCount,
+          searchesCount,
+          savedRemindersCount,
+          moduleClicks: modClicksObj,
+          topModule: topModId ? { id: topModId, title: MODULE_LABELS[topModId], count: topModCount } : null,
+          enabledModulesList,
+          topChannels: userTopChannels,
+          recentSearches: Array.isArray(reg.recentSearches) ? reg.recentSearches.slice(0, 6) : [],
           lastScanMs,
           firstSeenAt,
           updatedAt: lastSeenAt,
@@ -4328,30 +4682,64 @@ async function handleRequest(req, res) {
           : isToday
           ? active24hUsers
           : 0,
+        appOpens: Number(rec.appOpens || 0),
+        postClicks: Number(rec.postClicks || 0),
+        searches: Number(rec.searches || 0),
         scans: rec.scans || (isToday ? allTimeScans : 0),
         messagesRead: rec.messagesRead || (isToday ? allTimeMessages : 0),
         insightsFound: rec.insightsFound || (isToday ? allTimeInsights : 0),
       });
     }
 
-    const MODULE_LABELS = {
-      events: 'Tadbirlar',
-      conferences: 'Ilmiy & Maqola',
-      volunteering: 'Volontyorlik',
-      scholarships: 'Stipendiya & Exchange',
-      competitions: 'Musobaqa & Tanlov',
-    };
+    const totalModEngagement = Object.values(moduleEngagementMap).reduce((a, b) => a + b, 0);
     const moduleBreakdown = Object.keys(MODULE_LABELS).map((id) => {
       const cnt = moduleCounts[id] || 0;
       const pct = totalInsightsFound > 0 ? Math.round((cnt / totalInsightsFound) * 100) : 0;
+      const eng = moduleEngagementMap[id] || 0;
+      const engPct = totalModEngagement > 0 ? Math.round((eng / totalModEngagement) * 100) : 0;
+      const interestedUsers = usersList
+        .filter((u) => Number(u.moduleClicks?.[id] || 0) > 0)
+        .sort((a, b) => Number(b.moduleClicks?.[id] || 0) - Number(a.moduleClicks?.[id] || 0))
+        .slice(0, 5)
+        .map((u) => ({
+          name: u.firstName,
+          username: u.username,
+          count: Number(u.moduleClicks?.[id] || 0),
+        }));
       return {
         id,
         title: MODULE_LABELS[id],
         count: cnt,
         pct,
+        engagementCount: eng,
+        engagementPct: engPct,
         enabledUsers: moduleEnabledByUsers[id] || 0,
+        interestedUsers,
       };
     });
+
+    const totalAllPostClicks = Math.max(Number(db.analytics?.totalPostClicks || 0), sumPostClicks);
+    const topClickedChannels = Object.values(db.analytics?.channelClicks || {})
+      .filter((c) => c && Number(c.clicks || 0) > 0)
+      .sort((a, b) => Number(b.clicks || 0) - Number(a.clicks || 0))
+      .slice(0, 10)
+      .map((c) => ({
+        handle: c.handle,
+        title: c.title || c.handle,
+        clicks: Number(c.clicks || 0),
+        uniqueUsersCount: Array.isArray(c.uniqueUsers) ? c.uniqueUsers.length : 1,
+        pct: totalAllPostClicks > 0 ? Math.round((Number(c.clicks || 0) / totalAllPostClicks) * 100) : 0,
+      }));
+
+    const topClickedPosts = Object.values(db.analytics?.postClicks || {})
+      .filter((p) => p && Number(p.clicks || 0) > 0)
+      .sort((a, b) => Number(b.clicks || 0) - Number(a.clicks || 0))
+      .slice(0, 6);
+
+    const topSearchTerms = Object.values(db.analytics?.searchTerms || {})
+      .filter((t) => t && Number(t.count || 0) > 0)
+      .sort((a, b) => Number(b.count || 0) - Number(a.count || 0))
+      .slice(0, 10);
 
     const topChannels = Array.from(channelStatsMap.values())
       .sort((a, b) => b.count - a.count)
@@ -4362,6 +4750,8 @@ async function handleRequest(req, res) {
       }));
 
     const memMb = Math.round((process.memoryUsage().rss || 0) / (1024 * 1024));
+    const totalSuggestions = Array.isArray(db.suggestions) ? db.suggestions.length : 0;
+    const totalContactThreads = Object.keys(db.contactThreads || {}).length;
 
     res.writeHead(200, { 'Content-Type': 'application/json' });
     return res.end(
@@ -4379,6 +4769,13 @@ async function handleRequest(req, res) {
           active24hUsers: Math.max(active24hUsers, onlineSessionsCount),
           active7dUsers: Math.max(active7dUsers, active24hUsers),
           botVisitorsCount: Math.max(botVisitorRecords.length, usersList.filter((u) => u.hasUsedBot).length),
+          totalAppOpens: Math.max(Number(db.analytics?.totalAppOpens || 0), sumAppOpens),
+          totalBotStarts: sumBotStarts,
+          totalPostClicks: totalAllPostClicks,
+          totalSearches: Math.max(Number(db.analytics?.totalSearches || 0), sumSearches),
+          totalSavedReminders: sumSavedReminders,
+          totalSuggestions,
+          totalContactThreads,
           totalChannels,
           totalMessagesScanned: allTimeMessages,
           totalInsightsFound: allTimeInsights,
@@ -4390,6 +4787,9 @@ async function handleRequest(req, res) {
         moduleBreakdown,
         dailySeries,
         topChannels,
+        topClickedChannels,
+        topClickedPosts,
+        topSearchTerms,
         usersList,
       })
     );
@@ -4493,6 +4893,29 @@ async function handleRequest(req, res) {
 
     res.writeHead(200, { 'Content-Type': 'application/json' });
     return res.end(JSON.stringify({ ok: true, ...savedPrefs }));
+  }
+
+  // ANALITIKA HODISALARI (Kirishlar, Bo'lim qiziqishlari, Kanal/Post clicklari, Qidiruvlar)
+  if (url.pathname === '/api/analytics/event' && req.method === 'POST') {
+    const body = await readJson();
+    const userKey = String(body?.userKey || headerUserKey || '').trim();
+    const saved = loadUserSession(userKey, headerSecret, headerToken);
+    const tgId = String(body?.telegramId || saved?.session?.telegramId || (userKey.startsWith('tg_') ? userKey.slice(3) : ''))
+      .replace(/^tg_/, '')
+      .trim();
+
+    const db = loadAllUsersDb();
+    recordAnalyticsEvent(db, {
+      ...body,
+      userKey,
+      telegramId: tgId,
+      firstName: body?.firstName || saved?.session?.firstName || '',
+      username: body?.username || saved?.session?.username || '',
+    });
+    saveAllUsersDb(db);
+
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({ ok: true }));
   }
 
   // ALOQA (CONTACT CHAT): Foydalanuvchi <-> Muallif (Admin ID: 8004724563)
