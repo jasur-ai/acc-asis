@@ -4680,9 +4680,9 @@ const ALL_MONTHS_MAP = {
 };
 const UZ_MONTHS_CANON = ['yanvar', 'fevral', 'mart', 'aprel', 'may', 'iyun', 'iyul', 'avgust', 'sentabr', 'oktabr', 'noyabr', 'dekabr'];
 const MONTH_RE = Object.keys(ALL_MONTHS_MAP).sort((a, b) => b.length - a.length).join('|');
-const DATE_IGNORE_LINE_RE = /farmon|qaror|\bqonun\b|konstitutsiya|tug['‘’ʻ]?ilgan|asos\s+solingan|tashkil\s+topgan|\bsonli\b|\bpf-\d|\bpq-\d|\bo['‘’ʻ]?rq-\d|yildan\s+beri|\byilgi\b/i;
-const DEADLINE_CTX_RE = /deadline|oxirgi\s+muddat|so['‘’ʻ]?nggi\s+muddat|so['‘’ʻ]?nggi\s+kun|\bmuddat|gacha\b|qadar\b|qabul.{0,22}(?:tugaydi|yakun)|ariza.{0,22}gacha|ro['‘’ʻ]?yxatdan\s+o['‘’ʻ]?t|\buntil\b|\bby\b|\bcloses\b|apply\s+before|\bdo\s+\d/i;
-const EVENT_CTX_RE = /\bsana\b|\bvaqt|\bqachon\b|bo['‘’ʻ]?lib\s+o['‘’ʻ]?tadi|o['‘’ʻ]?tkaziladi|boshlanadi|\bkuni\b|\bdate\b|\bwhen\b|\bstarts?\b/i;
+const DATE_IGNORE_LINE_RE = /farmon|qaror|\bqonun\b|konstitutsiya|tug['‘’ʻ]?ilgan|asos\s+solingan|tashkil\s+topgan|\bsonli\b|\bpf-\d|\bpq-\d|\bo['‘’ʻ]?rq-\d|yildan\s+beri|\byilgi\b|buyrug['‘’ʻ]?i|buyruq|rasmiy\s+asos|rejasi|\d+\s*-\s*band|\bbandi\b|\d+\s*-\s*son(?:\s+buyru|\s+qaror)?|sonli\s+buyruq|hujjat\s+raqami/i;
+const DEADLINE_CTX_RE = /deadline|oxirgi\s+muddat|so['‘’ʻ]?nggi\s+muddat|so['‘’ʻ]?nggi\s+kun|\bmuddat|gacha\b|qadar\b|qabul.{0,22}(?:tugaydi|yakun)|ariza.{0,22}gacha|(?:maqola|tezis|hujjat|ariza|loyiha|ishlar|nominatsiya)(?:lar)?\s+qabul|qabul(?:i)?\s*[:\-–]|ro['‘’ʻ]?yxatdan\s+o['‘’ʻ]?tish\s*[:\-–]|ro['‘’ʻ]?yxatdan\s+o['‘’ʻ]?t|topshirish\s*[:\-–]|submission\s+deadline|paper\s+deadline|registration\s+deadline|priyom|прием|приём|дедлайн|срок\s+подачи|\buntil\b|\bby\b|\bcloses\b|apply\s+before|\bdo\s+\d/i;
+const EVENT_CTX_RE = /\bsana\b|\bvaqt|\bqachon\b|bo['‘’ʻ]?lib\s+o['‘’ʻ]?tadi|o['‘’ʻ]?tkaziladi|boshlanadi|\bkuni\b|konferensiya\s*[:\-–]|anjuman\s*[:\-–]|tadbir\s*[:\-–]|forum\s*[:\-–]|hackathon\s*[:\-–]|xakaton\s*[:\-–]|olimpiada\s*[:\-–]|musobaqa\s*[:\-–]|o['‘’ʻ]?tkazilish\s+sana|o['‘’ʻ]?tadigan\s+kun|event\s+date|conference\s+date|дата\s+проведения|\bdate\b|\bwhen\b|\bstarts?\b/i;
 
 function makeValidDate(y, m, d) {
   if (!Number.isInteger(y) || !Number.isInteger(m) || !Number.isInteger(d)) return null;
@@ -4703,6 +4703,17 @@ function formatCanonUzDate(dt, currentYear) {
 }
 
 function extractBestPostDate(text, moduleId = 'events', postedAtSec = 0) {
+  const emptyRes = (expired = false) => ({
+    found: expired,
+    expired,
+    days: null,
+    label: '',
+    iso: '',
+    deadlineLabel: '',
+    deadlineIso: '',
+    eventLabel: '',
+    eventIso: '',
+  });
   const now = new Date();
   const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
   const postedDt = postedAtSec > 0 ? new Date(postedAtSec * 1000) : null;
@@ -4710,9 +4721,67 @@ function extractBestPostDate(text, moduleId = 'events', postedAtSec = 0) {
     ? new Date(postedDt.getFullYear(), postedDt.getMonth(), postedDt.getDate())
     : null;
 
-  const resolveInferredYear = (mi, ctxStr) => {
+  const lines = String(text || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const parsedLines = [];
+
+  // Pass 1: Har bir qatorni normallashtirib, post ichidagi aniq yilli tayanch (anchor) sanani topamiz
+  const explicitAnchors = [];
+  for (const rawLine of lines) {
+    const lineNorm = normalizeUzbekTextForClassifier(rawLine);
+    if (!lineNorm || DATE_IGNORE_LINE_RE.test(lineNorm)) continue;
+    const isEvLine = EVENT_CTX_RE.test(lineNorm) || /📅|🗓/.test(rawLine);
+    parsedLines.push({ rawLine, lineNorm, isEvLine });
+
+    let am;
+    const aRe1 = new RegExp(`\\b(20\\d{2})\\s*-?\\s*yil(?:ning|gi|i)?\\s*(?:\\d{1,2}\\s*[-–—]\\s*)?(\\d{1,2})\\s*[-–.]?\\s*(${MONTH_RE})\\b`, 'gi');
+    while ((am = aRe1.exec(lineNorm))) {
+      const mi = ALL_MONTHS_MAP[am[3].toLowerCase()];
+      const dt = makeValidDate(Number(am[1]), mi, Number(am[2]));
+      if (dt) explicitAnchors.push({ dt, year: dt.getFullYear(), month: dt.getMonth(), isEvLine });
+    }
+    const aRe2 = new RegExp(`\\b(\\d{1,2})\\s*[-–.]?\\s*(${MONTH_RE})(?:gacha|qadar|ga|da|dan|ning|i)?\\s*,?\\s*(20\\d{2})(?:\\s*-?\\s*yil)?\\b`, 'gi');
+    while ((am = aRe2.exec(lineNorm))) {
+      const mi = ALL_MONTHS_MAP[am[2].toLowerCase()];
+      const dt = makeValidDate(Number(am[3]), mi, Number(am[1]));
+      if (dt) explicitAnchors.push({ dt, year: dt.getFullYear(), month: dt.getMonth(), isEvLine });
+    }
+    const aRe3 = new RegExp(`\\b(${MONTH_RE})\\s+(\\d{1,2})(?:st|nd|rd|th)?\\s*,?\\s*(20\\d{2})\\b`, 'gi');
+    while ((am = aRe3.exec(lineNorm))) {
+      const mi = ALL_MONTHS_MAP[am[1].toLowerCase()];
+      const dt = makeValidDate(Number(am[3]), mi, Number(am[2]));
+      if (dt) explicitAnchors.push({ dt, year: dt.getFullYear(), month: dt.getMonth(), isEvLine });
+    }
+    const aReIso = /\b(20\d{2})[-./](\d{1,2})[-./](\d{1,2})\b/g;
+    while ((am = aReIso.exec(lineNorm))) {
+      const dt = makeValidDate(Number(am[1]), Number(am[2]) - 1, Number(am[3]));
+      if (dt) explicitAnchors.push({ dt, year: dt.getFullYear(), month: dt.getMonth(), isEvLine });
+    }
+    const aReNum = /\b(\d{1,2})[./](\d{1,2})[./](20\d{2})\b/g;
+    while ((am = aReNum.exec(lineNorm))) {
+      const dt = makeValidDate(Number(am[3]), Number(am[2]) - 1, Number(am[1]));
+      if (dt) explicitAnchors.push({ dt, year: dt.getFullYear(), month: dt.getMonth(), isEvLine });
+    }
+  }
+
+  let anchor = null;
+  if (explicitAnchors.length > 0) {
+    const futureEvAnchors = explicitAnchors.filter((a) => a.dt >= today && a.isEvLine).sort((a, b) => a.dt - b.dt);
+    const futureAnyAnchors = explicitAnchors.filter((a) => a.dt >= today).sort((a, b) => a.dt - b.dt);
+    const recentAnchors = explicitAnchors.filter((a) => a.year >= today.getFullYear() - 1).sort((a, b) => b.dt - a.dt);
+    anchor = futureEvAnchors[0] || futureAnyAnchors[0] || recentAnchors[0] || null;
+  }
+
+  const resolveInferredYear = (mi, ctxStr, isDeadlineHint = false) => {
     const preYear = ctxStr.match(/\b(20\d{2})\s*-?\s*yil/i);
     if (preYear) return Number(preYear[1]);
+    if (anchor) {
+      if (isDeadlineHint) {
+        return mi <= anchor.month ? anchor.year : anchor.year - 1;
+      }
+      if (anchor.month <= 2 && mi >= 9) return anchor.year - 1;
+      if (anchor.month >= 9 && mi <= 2) return anchor.year + 1;
+      return anchor.year;
+    }
     if (postedDay) {
       let y = postedDay.getFullYear();
       if (mi < postedDay.getMonth() - 2) y += 1;
@@ -4723,25 +4792,38 @@ function extractBestPostDate(text, moduleId = 'events', postedAtSec = 0) {
     return y;
   };
 
-  const lines = String(text || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  // Pass 2: Har bir sanani mahalliy kontekst + qator konteksti bo'yicha ajratish
   const candidates = [];
-
-  for (const rawLine of lines) {
-    const lineNorm = normalizeUzbekTextForClassifier(rawLine);
-    if (!lineNorm || DATE_IGNORE_LINE_RE.test(lineNorm)) continue;
-
-    const isDeadline = DEADLINE_CTX_RE.test(lineNorm);
-    const isEvent = EVENT_CTX_RE.test(lineNorm);
-    const tier = isDeadline ? 1 : isEvent ? 2 : 3;
-    const baseScore = isDeadline ? 100 : isEvent ? 55 : 10;
+  for (const { rawLine, lineNorm, isEvLine } of parsedLines) {
+    const lineIsDeadline = DEADLINE_CTX_RE.test(lineNorm) || /⏳|⏰/.test(rawLine);
+    const lineIsEvent = isEvLine;
 
     const pushCandidate = (dt, matchIndex = 0, matchedText = '') => {
       if (!dt) return;
-      const aroundStart = Math.max(0, matchIndex - 18);
-      const aroundEnd = Math.min(lineNorm.length, matchIndex + matchedText.length + 18);
-      const localCtx = lineNorm.slice(aroundStart, aroundEnd);
+      const before = lineNorm.slice(Math.max(0, matchIndex - 36), matchIndex);
+      const after = lineNorm.slice(matchIndex + matchedText.length, Math.min(lineNorm.length, matchIndex + matchedText.length + 26));
+      const localCtx = `${before} ${matchedText} ${after}`;
       const mLower = String(matchedText || '').toLowerCase();
 
+      const localDeadline = /(?:gacha|qadar)\b/.test(mLower) || DEADLINE_CTX_RE.test(localCtx);
+      const localEvent = EVENT_CTX_RE.test(localCtx) && !/(?:gacha|qadar)\b/.test(mLower);
+
+      let kind = 'other';
+      if (localDeadline && !localEvent) {
+        kind = 'deadline';
+      } else if (localEvent && !localDeadline) {
+        kind = 'event';
+      } else if (localDeadline && localEvent) {
+        kind = /(?:gacha|qadar)\b/.test(mLower) || DEADLINE_CTX_RE.test(before) ? 'deadline' : 'event';
+      } else if (lineIsDeadline && !lineIsEvent) {
+        kind = 'deadline';
+      } else if (lineIsEvent && !lineIsDeadline) {
+        kind = 'event';
+      } else if (lineIsDeadline && lineIsEvent) {
+        kind = /(?:gacha|qadar)\b/.test(mLower) ? 'deadline' : 'event';
+      }
+
+      const baseScore = kind === 'deadline' ? 100 : kind === 'event' ? 55 : 10;
       let ctxDelta = 0;
       if (/(?:gacha|qadar)\b/.test(mLower) || /\b(deadline|oxirgi\s+muddat|so'?nggi\s+muddat|until|apply\s+before)\b/.test(localCtx)) {
         ctxDelta += 35;
@@ -4751,7 +4833,7 @@ function extractBestPostDate(text, moduleId = 'events', postedAtSec = 0) {
 
       candidates.push({
         dt,
-        tier,
+        kind,
         score: baseScore + ctxDelta,
         iso: formatIsoDate(dt),
         label: formatCanonUzDate(dt, today.getFullYear()),
@@ -4773,14 +4855,15 @@ function extractBestPostDate(text, moduleId = 'events', postedAtSec = 0) {
     }
 
     // 2. Day-month / range: "20-25 dekabr 2026", "25-dekabrgacha", "25 December 2026", "25 dekabrya"
-    const reDayMonth = new RegExp(`(?:\\b\\d{1,2}\\s*[-–—]\\s*)?\\b(\\d{1,2})\\s*[-–.]?\\s*(${MONTH_RE})(?:gacha|qadar|ga|da|dan|ning|i)?(?:\\s*,?\\s*(20\\d{2}))?\\b`, 'gi');
+    const reDayMonth = new RegExp(`(?:\\b\\d{1,2}\\s*[-–—]\\s*)?\\b(\\d{1,2})\\s*[-–.]?\\s*(${MONTH_RE})(?:gacha|qadar|ga|da|dan|ning|i)?(?:\\s*,?\\s*(20\\d{2})(?:\\s*-?\\s*yil)?)?\\b`, 'gi');
     while ((m = reDayMonth.exec(lineNorm))) {
       if (spanOverlaps(m.index, m.index + m[0].length)) continue;
       usedSpans.push([m.index, m.index + m[0].length]);
       const day = Number(m[1]);
       const mi = ALL_MONTHS_MAP[m[2].toLowerCase()];
       const ctxPrefix = lineNorm.slice(Math.max(0, m.index - 22), m.index);
-      const y = m[3] ? Number(m[3]) : resolveInferredYear(mi, ctxPrefix);
+      const isDlHint = lineIsDeadline || /(?:gacha|qadar)\b/i.test(m[0]);
+      const y = m[3] ? Number(m[3]) : resolveInferredYear(mi, ctxPrefix, isDlHint);
       pushCandidate(makeValidDate(y, mi, day), m.index, m[0]);
     }
 
@@ -4791,7 +4874,7 @@ function extractBestPostDate(text, moduleId = 'events', postedAtSec = 0) {
       usedSpans.push([m.index, m.index + m[0].length]);
       const mi = ALL_MONTHS_MAP[m[1].toLowerCase()];
       const day = Number(m[2]);
-      const y = m[3] ? Number(m[3]) : resolveInferredYear(mi, '');
+      const y = m[3] ? Number(m[3]) : resolveInferredYear(mi, '', lineIsDeadline);
       pushCandidate(makeValidDate(y, mi, day), m.index, m[0]);
     }
 
@@ -4811,7 +4894,7 @@ function extractBestPostDate(text, moduleId = 'events', postedAtSec = 0) {
     }
 
     // 5b. Yilsiz qisqa DD.MM / DD/MM faqat deadline/event qatorida (vaqt HH:MM yoki foizlardan himoyalangan)
-    if (isDeadline || isEvent) {
+    if (lineIsDeadline || lineIsEvent) {
       const reShortNum = /\b(\d{1,2})[./](\d{1,2})(?:gacha|qadar|da)?\b/g;
       while ((m = reShortNum.exec(lineNorm))) {
         if (spanOverlaps(m.index, m.index + m[0].length)) continue;
@@ -4822,13 +4905,14 @@ function extractBestPostDate(text, moduleId = 'events', postedAtSec = 0) {
         const mm = Number(m[2]);
         if (mm < 1 || mm > 12 || dd < 1 || dd > 31) continue;
         const ctxPrefix = lineNorm.slice(Math.max(0, m.index - 22), m.index);
-        const y = resolveInferredYear(mm - 1, ctxPrefix);
+        const isDlHint = lineIsDeadline || /(?:gacha|qadar)\b/i.test(m[0]);
+        const y = resolveInferredYear(mm - 1, ctxPrefix, isDlHint);
         pushCandidate(makeValidDate(y, mm - 1, dd), m.index, m[0]);
       }
     }
 
     // 6. Relative dates on explicit deadline/event lines anchored to postedAt
-    if ((isDeadline || isEvent) && postedDay) {
+    if ((lineIsDeadline || lineIsEvent) && postedDay) {
       if (/\bbugun\b/.test(lineNorm)) pushCandidate(new Date(postedDay.getTime()), 0, 'bugun');
       if (/\bertaga\b/.test(lineNorm)) pushCandidate(new Date(postedDay.getTime() + 86400000), 0, 'ertaga');
       if (/\bindinga\b/.test(lineNorm)) pushCandidate(new Date(postedDay.getTime() + 2 * 86400000), 0, 'indinga');
@@ -4840,30 +4924,70 @@ function extractBestPostDate(text, moduleId = 'events', postedAtSec = 0) {
     }
   }
 
-  if (!candidates.length) return { found: false, expired: false, days: null, label: '', iso: '' };
-  const future = candidates.filter((c) => c.dt >= today);
-  if (!future.length) return { found: true, expired: true, days: null, label: '', iso: '' };
+  // Pass 3: Deadline va O'tadigan kunni QAT'IY ajratish
+  if (!candidates.length) return emptyRes(false);
 
-  future.sort((a, b) => {
-    if (moduleId === 'events') {
-      const aRank = a.tier === 2 ? 2 : a.tier === 1 ? 1 : 0;
-      const bRank = b.tier === 2 ? 2 : b.tier === 1 ? 1 : 0;
-      if (bRank !== aRank) return bRank - aRank;
-    } else {
-      if (a.tier !== b.tier) return a.tier - b.tier;
-    }
-    if (b.score !== a.score) return b.score - a.score;
-    return a.dt - b.dt;
-  });
+  const deadlineAll = candidates.filter((c) => c.kind === 'deadline');
+  const eventAll = candidates.filter((c) => c.kind === 'event');
+  const otherAll = candidates.filter((c) => c.kind === 'other');
+  const byScoreThenDate = (a, b) => (b.score !== a.score ? b.score - a.score : a.dt - b.dt);
 
-  const best = future[0];
-  return {
-    found: true,
-    expired: false,
-    days: Math.round((best.dt - today) / 86400000),
-    label: best.label,
-    iso: best.iso,
-  };
+  if (deadlineAll.length > 0) {
+    const futureDeadlines = deadlineAll.filter((c) => c.dt >= today).sort(byScoreThenDate);
+    // Agar postda aniq deadline (qabul/ro'yxat muddati) berilgan bo'lsa va u ALLAQACHON o'tib ketgan bo'lsa —
+    // kelajakdagi tadbir kuniga qarab qolib ketmaymiz, post muddati tugagan!
+    if (futureDeadlines.length === 0) return emptyRes(true);
+
+    const bestDeadline = futureDeadlines[0];
+    const futureEvents = eventAll.filter((c) => c.dt >= today).sort(byScoreThenDate);
+    const bestEvent = futureEvents.find((c) => c.dt >= bestDeadline.dt) || futureEvents[0] || null;
+    return {
+      found: true,
+      expired: false,
+      days: Math.round((bestDeadline.dt - today) / 86400000),
+      label: bestDeadline.label,
+      iso: bestDeadline.iso,
+      deadlineLabel: bestDeadline.label,
+      deadlineIso: bestDeadline.iso,
+      eventLabel: bestEvent ? bestEvent.label : '',
+      eventIso: bestEvent ? bestEvent.iso : '',
+    };
+  }
+
+  const futureEvents = eventAll.filter((c) => c.dt >= today).sort(byScoreThenDate);
+  if (futureEvents.length > 0) {
+    const bestEvent = futureEvents[0];
+    return {
+      found: true,
+      expired: false,
+      days: Math.round((bestEvent.dt - today) / 86400000),
+      label: bestEvent.label,
+      iso: bestEvent.iso,
+      deadlineLabel: '',
+      deadlineIso: '',
+      eventLabel: bestEvent.label,
+      eventIso: bestEvent.iso,
+    };
+  }
+
+  const futureOther = otherAll.filter((c) => c.dt >= today).sort(byScoreThenDate);
+  if (futureOther.length > 0) {
+    const bestOther = futureOther[0];
+    const isEventMod = moduleId === 'events' || moduleId === 'volunteering';
+    return {
+      found: true,
+      expired: false,
+      days: Math.round((bestOther.dt - today) / 86400000),
+      label: bestOther.label,
+      iso: bestOther.iso,
+      deadlineLabel: isEventMod ? '' : bestOther.label,
+      deadlineIso: isEventMod ? '' : bestOther.iso,
+      eventLabel: isEventMod ? bestOther.label : '',
+      eventIso: isEventMod ? bestOther.iso : '',
+    };
+  }
+
+  return emptyRes(true);
 }
 
 function classifyPost(text, handle, channelTitle, messageId, enabled, forcedModule, suffix = '', postedAt = 0) {
@@ -4939,8 +5063,10 @@ function classifyPost(text, handle, channelTitle, messageId, enabled, forcedModu
     insight,
     topics: detectPostTopics(lower, best),
     daysRemaining: d.days,
-    deadlineFormatted: d.label,
-    deadlineIso: d.iso || '',
+    deadlineFormatted: d.deadlineLabel || '',
+    deadlineIso: d.deadlineIso || '',
+    eventDateFormatted: d.eventLabel || '',
+    eventDateIso: d.eventIso || '',
     channelHandle: handle,
     channelTitle,
     registrationLink: url,
@@ -4973,7 +5099,7 @@ function classifyPost(text, handle, channelTitle, messageId, enabled, forcedModu
         : /seminar|webinar|vebinar|master|trening|workshop|pitch day/i.test(lower)
         ? 'Seminar'
         : 'Tadbir',
-      dateFormatted: d.label,
+      dateFormatted: d.eventLabel || d.label || '',
       location: pick(/(?:Manzil|Joy|Joyi)\s*[:\-–]\s*([^\n]+)/i) || (/online|onlayn|zoom/i.test(lower) ? 'Onlayn' : ''),
       organizer,
     };
@@ -4981,7 +5107,7 @@ function classifyPost(text, handle, channelTitle, messageId, enabled, forcedModu
   if (best === 'volunteering') {
     return {
       ...base,
-      eventDates: d.label,
+      eventDates: d.eventLabel || d.label || '',
       quotaLimit: pick(/(?:Kvota|O['‘’ʻ]?rin(?:lar)?)\s*[:\-–]\s*([^\n]+)/i),
       requirements: pick(/(?:Talablar)\s*[:\-–]\s*([^\n]+)/i),
     };
