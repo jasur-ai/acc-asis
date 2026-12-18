@@ -1284,16 +1284,15 @@ async function tgApiCall(tgBase, method, payload = null, timeoutMs = 10000) {
   }
 }
 
-async function sendFullWelcomeWithPhoto(tgBase, chatId, safeName, replyMarkup) {
+async function sendFullWelcomeWithPhoto(tgBase, chatId, safeName, replyMarkup, isAdmin = false) {
   const fullWelcomeHtml = [
     `<b>acc.asis — Telegram Insight Agent</b>`,
     ``,
-    `Salom, <b>${safeName}</b>. Agent hisobingizdagi kanallarni tahlil qilib, 5 ta yo‘nalishda faqat <b>londa insightlarni</b> ajratib beradi:`,
+    `Salom, <b>${safeName}</b>. Agent foydali kanallarni tahlil qilib, 5 ta yo‘nalishda faqat <b>londa insightlarni</b> ajratib beradi:`,
     `• <b>Tadbirlar va Musobaqalar</b> (Zakovat, Debate, Forum)`,
     `• <b>Ilmiy Anjuman va Maqolalar</b> (Jurnal, Tezis, Oylik ro‘yxat)`,
     `• <b>Volontyorlik, Stipendiyalar va Tanlovlar</b>`,
-    ``,
-    `<b>Xavfsizlik:</b> SMS kod va 2FA parolingiz hech kimga (hatto muallifga ham) ko‘rinmaydi va hisobingiz begonaga ulanmaydi.`,
+    ...(isAdmin ? [``, `<b>Xavfsizlik:</b> SMS kod va 2FA parolingiz hech kimga ko‘rinmaydi.`] : []),
   ].join('\n');
 
   let sentPhotoOk = false;
@@ -1513,7 +1512,15 @@ async function deliverAdminContactReply(tgBase, { threadId = '', text = '' } = {
   };
 }
 
-function getSharedAdminFeedData(db) {
+function isPrivateChannelHandleOrUrl(handle = '', sourceUrl = '') {
+  const h = String(handle || '').trim();
+  const u = String(sourceUrl || '').trim();
+  if (!h || /^c\//i.test(h)) return true;
+  if (/\/t\.me\/c\//i.test(u)) return true;
+  return false;
+}
+
+function getSharedAdminFeedData(db, { includePrivate = false } = {}) {
   const usersMap = db?.users && typeof db.users === 'object' ? db.users : {};
   const adminKey = `tg_${ADMIN_TELEGRAM_ID}`;
   const candidates = [];
@@ -1542,9 +1549,31 @@ function getSharedAdminFeedData(db) {
   const demo = buildDemoDataset();
   const hasRealContent = bestRec && ((bestRec.insights && bestRec.insights.length > 0) || (bestRec.chats && bestRec.chats.length > 0));
   if (hasRealContent) {
-    const folders = Array.isArray(bestRec.folders) && bestRec.folders.length > 0 ? bestRec.folders : [{ id: 'all', title: 'Barcha kanallar va guruhlar', chatsCount: bestRec.chats?.length || 0 }];
-    const chats = Array.isArray(bestRec.chats) ? bestRec.chats : [];
-    const insights = Array.isArray(bestRec.insights) && bestRec.insights.length > 0 ? bestRec.insights : demo.insights;
+    const rawFolders = Array.isArray(bestRec.folders) && bestRec.folders.length > 0 ? bestRec.folders : [{ id: 'all', title: 'Barcha kanallar va guruhlar', chatsCount: bestRec.chats?.length || 0 }];
+    const rawChats = Array.isArray(bestRec.chats) ? bestRec.chats : [];
+    const rawInsights = Array.isArray(bestRec.insights) && bestRec.insights.length > 0 ? bestRec.insights : demo.insights;
+
+    let folders = rawFolders;
+    let chats = rawChats;
+    let insights = rawInsights;
+    if (!includePrivate) {
+      chats = rawChats.filter((c) => c && c.username && !/^c\//i.test(String(c.username).trim()));
+      insights = rawInsights.filter((it) => it && !isPrivateChannelHandleOrUrl(it.channelHandle, it.sourceUrl));
+      const hasFolderTags = chats.some((c) => Array.isArray(c.folders));
+      folders = rawFolders
+        .map((f) => {
+          if (!f) return null;
+          if (f.id === 'all') return { ...f, chatsCount: chats.length };
+          if (!hasFolderTags) return f;
+          const cnt = chats.filter((c) => Array.isArray(c.folders) && c.folders.includes(f.id)).length;
+          return cnt > 0 ? { ...f, chatsCount: cnt } : null;
+        })
+        .filter(Boolean);
+      if (folders.length === 0) {
+        folders = [{ id: 'all', title: 'Barcha kanallar va guruhlar', chatsCount: chats.length }];
+      }
+    }
+
     return {
       adminConnected: Boolean(bestRec.sessionString),
       isDemoFallback: !Array.isArray(bestRec.insights) || bestRec.insights.length === 0,
@@ -1646,26 +1675,23 @@ function buildSecurityGuaranteeText() {
   ].join('\n');
 }
 
-function buildStartGuideText(safeName) {
+function buildStartGuideText(safeName, isAdmin = false) {
   return [
     `<b>acc.asis — Foydalanish Qo‘llanmasi</b>`,
     ``,
     `Salom, <b>${safeName}</b>. Agent barcha foydali Telegram kanallaridan e’lonlarni 5 ta yo‘nalishda (Tadbirlar, Ilmiy maqolalar, Volontyorlik, Stipendiyalar, Musobaqalar) saralab beradi.`,
     ``,
     `<b>Boshlash tartibi:</b>`,
-    `1. Pastdagi <b>acc.asis Mini Appni Ochish</b> tugmasini bosing — <b>login yoki parol kiritish shart emas</b>.`,
-    `2. <b>Profil</b>dan kerakli papka/kanallar va yo‘nalishlarni o‘zingizga moslab sozlang.`,
+    `1. Pastdagi <b>acc.asis Mini Appni Ochish</b> tugmasini bosing — o‘z qidiruv va bo‘limlaringizni darhol ko‘rasiz.`,
+    `2. <b>Profil</b>dan o‘zingizga kerakli papka/kanallar va yo‘nalishlarni alohida sozlab oling.`,
     `3. Muhim e’lonlarda <b>Eslatma</b>ni bosing — barchasi <b>Kalendar</b>da saqlanadi.`,
     `4. Foydali kanal, guruh yoki to‘plam qo‘shmoqchi bo‘lsangiz, /tavsiya buyrug‘i yoki ilovadagi <b>Tavsiya</b> bo‘limidan yuboring.`,
-    ``,
-    `<b>Maxfiylik kafolati:</b>`,
-    `• Sizdan hech qanday telefon raqam, SMS kod yoki 2FA parol so‘ralmaydi.`,
-    `• Shaxsiy hisobingizga ulanmaydi va shaxsiy chatlaringizga umuman kirilmaydi.`,
+    ...(isAdmin ? [``, `<b>Admin Xavfsizligi:</b> SMS kod va 2FA parol faqat Admin sessiyasi uchun ishlatiladi.`] : []),
   ].join('\n');
 }
 
 async function handleBotUpdate(tgBase, upd) {
-  const guideReplyMarkup = {
+  const makeGuideReplyMarkup = (isAdmin = false) => ({
     inline_keyboard: [
       [
         {
@@ -1673,19 +1699,25 @@ async function handleBotUpdate(tgBase, upd) {
           web_app: { url: PUBLIC_MINI_APP_URL },
         },
       ],
-      [
-        { text: '5 ta Yo‘nalish', callback_data: 'show_modules' },
-        { text: 'Xavfsizlik kafolati', callback_data: 'show_security' },
-      ],
-      [
-        { text: 'Kanal tavsiya qilish', callback_data: 'start_suggest' },
-        { text: 'Muallif bilan aloqa', callback_data: 'start_contact' },
-      ],
+      isAdmin
+        ? [
+            { text: '5 ta Yo‘nalish', callback_data: 'show_modules' },
+            { text: 'Xavfsizlik kafolati', callback_data: 'show_security' },
+          ]
+        : [
+            { text: '5 ta Yo‘nalish', callback_data: 'show_modules' },
+            { text: 'Kanal tavsiya qilish', callback_data: 'start_suggest' },
+          ],
+      ...(isAdmin
+        ? [
+            [
+              { text: 'Kanal tavsiya qilish', callback_data: 'start_suggest' },
+              { text: 'Muallif bilan aloqa', callback_data: 'start_contact' },
+            ],
+          ]
+        : [[{ text: 'Muallif bilan aloqa', callback_data: 'start_contact' }]]),
     ],
-  };
-
-  const fullReplyMarkup = guideReplyMarkup;
-  const shortReplyMarkup = guideReplyMarkup;
+  });
 
   const msg = upd.message;
   if (msg && typeof msg.text === 'string') {
@@ -1694,6 +1726,8 @@ async function handleBotUpdate(tgBase, upd) {
     const arg = (text.split(/\s+/)[1] || '').toLowerCase();
     const chatId = msg.chat.id;
     const fromId = String(msg.from?.id || '');
+    const isSenderAdmin = fromId === ADMIN_TELEGRAM_ID;
+    const guideReplyMarkup = makeGuideReplyMarkup(isSenderAdmin);
     const rawName = msg.from?.first_name || 'Foydalanuvchi';
     const fullSenderName = [msg.from?.first_name, msg.from?.last_name].filter(Boolean).join(' ') || rawName;
     const safeName = String(rawName).replace(/[<>&]/g, '');
@@ -1725,12 +1759,12 @@ async function handleBotUpdate(tgBase, upd) {
       const forceFirst = arg === 'first' || arg === 'full' || arg === 'intro';
 
       if (visitor.isFirstStart || forceFirst) {
-        await sendFullWelcomeWithPhoto(tgBase, chatId, safeName, fullReplyMarkup);
+        await sendFullWelcomeWithPhoto(tgBase, chatId, safeName, guideReplyMarkup, isSenderAdmin);
       }
 
       await tgApiCall(tgBase, 'sendMessage', {
         chat_id: chatId,
-        text: buildStartGuideText(safeName),
+        text: buildStartGuideText(safeName, isSenderAdmin),
         parse_mode: 'HTML',
         reply_markup: guideReplyMarkup,
       });
@@ -1775,6 +1809,13 @@ async function handleBotUpdate(tgBase, upd) {
     }
 
     if (cmd === '/security' || cmd === '/2fa') {
+      if (!isSenderAdmin) {
+        await tgApiCall(tgBase, 'sendMessage', {
+          chat_id: chatId,
+          text: 'Ushbu bo‘lim faqat Admin uchun.',
+        });
+        return;
+      }
       await tgApiCall(tgBase, 'sendMessage', {
         chat_id: chatId,
         text: buildSecurityGuaranteeText(),
@@ -1931,11 +1972,11 @@ async function handleBotUpdate(tgBase, upd) {
           `• /tavsiya — Kanal, guruh yoki to‘plam tavsiya qilish`,
           `• /contact — Muallif bilan bog‘lanish`,
           `• /modules — 5 ta yo‘nalish haqida`,
-          `• /security — Maxfiylik va xavfsizlik kafolati`,
+          ...(isSenderAdmin ? [`• /security — Maxfiylik va xavfsizlik kafolati (Admin)`] : []),
           `• /help — Yordam oynasi`,
         ].join('\n'),
         parse_mode: 'HTML',
-        reply_markup: shortReplyMarkup,
+        reply_markup: guideReplyMarkup,
       });
       return;
     }
@@ -1988,6 +2029,8 @@ async function handleBotUpdate(tgBase, upd) {
   if (upd.callback_query) {
     const cq = upd.callback_query;
     const chatId = cq.message?.chat?.id;
+    const isCqAdmin = String(cq.from?.id || '') === ADMIN_TELEGRAM_ID;
+    const cqGuideMarkup = makeGuideReplyMarkup(isCqAdmin);
     const rawName = cq.from?.first_name || 'Foydalanuvchi';
     const safeName = String(rawName).replace(/[<>&]/g, '');
 
@@ -2037,7 +2080,7 @@ async function handleBotUpdate(tgBase, upd) {
         },
       });
     } else if (chatId && cq.data === 'show_full_intro') {
-      await sendFullWelcomeWithPhoto(tgBase, chatId, safeName, fullReplyMarkup);
+      await sendFullWelcomeWithPhoto(tgBase, chatId, safeName, cqGuideMarkup, isCqAdmin);
     } else if (chatId && cq.data === 'show_modules') {
       await tgApiCall(tgBase, 'sendMessage', {
         chat_id: chatId,
@@ -2055,21 +2098,28 @@ async function handleBotUpdate(tgBase, upd) {
         },
       });
     } else if (chatId && cq.data === 'show_security') {
-      await tgApiCall(tgBase, 'sendMessage', {
-        chat_id: chatId,
-        text: buildSecurityGuaranteeText(),
-        parse_mode: 'HTML',
-        reply_markup: {
-          inline_keyboard: [
-            [
-              {
-                text: '2FA Bilan Hisobni Ulash',
-                web_app: { url: PUBLIC_MINI_APP_URL },
-              },
+      if (!isCqAdmin) {
+        await tgApiCall(tgBase, 'sendMessage', {
+          chat_id: chatId,
+          text: 'Ushbu bo‘lim faqat Admin uchun.',
+        });
+      } else {
+        await tgApiCall(tgBase, 'sendMessage', {
+          chat_id: chatId,
+          text: buildSecurityGuaranteeText(),
+          parse_mode: 'HTML',
+          reply_markup: {
+            inline_keyboard: [
+              [
+                {
+                  text: '2FA Bilan Hisobni Ulash',
+                  web_app: { url: PUBLIC_MINI_APP_URL },
+                },
+              ],
             ],
-          ],
-        },
-      });
+          },
+        });
+      }
     }
   }
 }
@@ -2089,21 +2139,21 @@ async function pollTelegramBot() {
     }
 
     const preStartDescription = [
-      'acc.asis — Shaxsiy Telegram Insight Agent.',
+      'acc.asis — Telegram Insight Agent.',
       '',
-      'Kanallaringizdagi minglab xabarlar ichidan faqat kerakli e’lonlarni 5 ta yo‘nalishda londa ajratib beradi:',
+      'Foydali kanallardagi minglab xabarlar ichidan faqat kerakli e’lonlarni 5 ta yo‘nalishda londa ajratib beradi:',
       '• Tadbirlar, Zakovat va Debate',
       '• Ilmiy Maqolalar, Jurnallar va Oylik Anjumanlar',
       '• Volontyorlik, Xalqaro Stipendiyalar va Tanlovlar',
       '',
-      'Xavfsizlik uchun 2FA yoqilgan bo‘lishi shart. Boshlash uchun START bosing.',
+      'Boshlash uchun START bosing.',
     ].join('\n');
 
     await Promise.allSettled([
       tgApiCall(tgBase, 'setMyDescription', { description: preStartDescription }),
       tgApiCall(tgBase, 'setMyShortDescription', {
         short_description:
-          'acc.asis — Tadbirlar, ilmiy maqolalar, volontyorlik, stipendiya va tanlovlarni kanallaringizdan londa ajratuvchi AI Agent.',
+          'acc.asis — Tadbirlar, ilmiy maqolalar, volontyorlik, stipendiya va tanlovlarni kanallardan londa ajratuvchi AI Agent.',
       }),
       tgApiCall(tgBase, 'setMyCommands', {
         commands: [
@@ -2113,7 +2163,6 @@ async function pollTelegramBot() {
           { command: 'tavsiya', description: 'Kanal yoki guruh tavsiya qilish' },
           { command: 'contact', description: 'Muallif bilan bog‘lanish' },
           { command: 'modules', description: '5 ta yo‘nalish haqida' },
-          { command: 'security', description: 'Xavfsizlik va maxfiylik kafolati' },
           { command: 'help', description: 'Yordam va barcha buyruqlar' },
         ],
       }),
@@ -2788,10 +2837,10 @@ async function handleRequest(req, res) {
   // OCHIQ UMUMIY OQIM (Zero-Login Public Shared Feed — Admin hisobidagi barcha ma'lumotlarni hammaga ko'rsatadi)
   if (url.pathname === '/api/public/feed' && req.method === 'GET') {
     const db = loadAllUsersDb();
-    const shared = getSharedAdminFeedData(db);
     const callerKey = headerUserKey || `anon_${Date.now()}`;
     const savedRec = loadUserSession(callerKey, headerSecret, headerToken);
     const isCallerAdmin = checkIsAdminRecord(callerKey, savedRec);
+    const shared = getSharedAdminFeedData(db, { includePrivate: isCallerAdmin });
     const tgId = callerKey.startsWith('tg_') ? callerKey.slice(3) : String(savedRec?.session?.telegramId || '');
     if (callerKey && !callerKey.startsWith('anon_')) {
       upsertUserRegistry(db, {
@@ -3020,7 +3069,7 @@ async function handleRequest(req, res) {
     const isCallerAdminInit = checkIsAdminRecord(userKey, existingSaved);
     if (!isCallerAdminInit) {
       const pubDb = loadAllUsersDb();
-      const shared = getSharedAdminFeedData(pubDb);
+      const shared = getSharedAdminFeedData(pubDb, { includePrivate: false });
       const tgIdPub = userKey.startsWith('tg_') ? userKey.slice(3) : '';
       const canonPub = resolveCanonicalRegistryKey(pubDb, { telegramId: tgIdPub, userKey });
       if (userKey && !userKey.startsWith('anon_')) {
@@ -3080,7 +3129,7 @@ async function handleRequest(req, res) {
 
     if (!saved || !saved.sessionString) {
       const admDb = loadAllUsersDb();
-      const sharedAdm = getSharedAdminFeedData(admDb);
+      const sharedAdm = getSharedAdminFeedData(admDb, { includePrivate: true });
       res.writeHead(200, { 'Content-Type': 'application/json' });
       return res.end(
         JSON.stringify({
@@ -3697,7 +3746,7 @@ async function handleRequest(req, res) {
       return res.end(
         JSON.stringify({
           ok: false,
-          message: 'Telegram chat ID aniqlanmadi. Avval Telegram hisobingiz bilan ulang.',
+          message: 'Telegram chat ID aniqlanmadi. Ilovani Telegram bot (@accass_agent) ichidan oching.',
         })
       );
     }
@@ -3767,7 +3816,7 @@ async function handleRequest(req, res) {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         return res.end(JSON.stringify({ ok: true, folders: saved.folders || [], chats: saved.chats || [] }));
       }
-      const sharedFd = getSharedAdminFeedData(loadAllUsersDb());
+      const sharedFd = getSharedAdminFeedData(loadAllUsersDb(), { includePrivate: checkIsAdminRecord(headerUserKey, saved) });
       res.writeHead(200, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({ ok: true, publicMode: true, folders: sharedFd.folders, chats: sharedFd.chats }));
     }
@@ -3846,13 +3895,17 @@ async function handleRequest(req, res) {
     }
 
     try {
+      const ALL_MODULES_ON = { events: true, conferences: true, volunteering: true, scholarships: true, competitions: true };
+      const isCallerAdminScan = checkIsAdminRecord(headerUserKey, loadUserSession(headerUserKey, headerSecret, headerToken));
+      const scanModules = isCallerAdminScan ? ALL_MODULES_ON : enabled;
+
       const t0 = Date.now();
       const g = await getGramJs();
       const fd = await fetchFolderData(client, false, headerUserKey);
       send('folders', { folders: publicFolders(fd), chats: fd.chats });
 
       let targets = fd.dialogs;
-      if (!selected.includes('all')) {
+      if (!isCallerAdminScan && !selected.includes('all')) {
         const allowed = new Set();
         for (const f of fd.folders) if (selected.includes(f.id)) f.entityIds.forEach((x) => allowed.add(String(x)));
         for (const s of selected) if (s.startsWith('chat_')) allowed.add(String(s.slice(5)));
@@ -3927,7 +3980,7 @@ async function handleRequest(req, res) {
               if (!txt || txt.length < 30) continue;
               if (m.date && m.date < effectiveCutoffSec) break;
               read++;
-              const items = extractInsights(txt, handle, title, m.id, enabled, m.date || 0);
+              const items = extractInsights(txt, handle, title, m.id, scanModules, m.date || 0);
               for (const it of items) {
                 if (seen.has(it.id)) continue;
                 seen.add(it.id);
@@ -3955,12 +4008,14 @@ async function handleRequest(req, res) {
       const saved = loadUserSession(headerUserKey, headerSecret, headerToken);
       if (saved) {
         const nextPrefsTs = Math.max(Number(saved.prefsUpdatedAt || 0), Date.now());
+        const keepFolders = isCallerAdminScan && Array.isArray(saved.selectedFolderIds) && saved.selectedFolderIds.length > 0 ? saved.selectedFolderIds : selected;
+        const keepModules = isCallerAdminScan ? (sanitizeEnabledModules(saved.enabledModules) || enabled) : enabled;
         saveUserSession(headerUserKey, {
           ...saved,
           folders: fd.dialogs.length > 0 ? publicFolders(fd) : (saved.folders || publicFolders(fd)),
           chats: fd.chats.length > 0 ? fd.chats : (saved.chats || []),
-          selectedFolderIds: selected,
-          enabledModules: enabled,
+          selectedFolderIds: keepFolders,
+          enabledModules: keepModules,
           uiPrefs: sanitizeUiPrefs(saved.uiPrefs),
           prefsUpdatedAt: nextPrefsTs,
           insights: all.length > 0 ? all : (saved.insights || []),
@@ -3975,8 +4030,8 @@ async function handleRequest(req, res) {
         persistUserPreferences(prefsDb, {
           userKey: headerUserKey,
           telegramId: saved.session?.telegramId || '',
-          selectedFolderIds: selected,
-          enabledModules: enabled,
+          selectedFolderIds: keepFolders,
+          enabledModules: keepModules,
           uiPrefs: saved.uiPrefs,
           prefsUpdatedAt: nextPrefsTs,
         });
@@ -3996,7 +4051,6 @@ async function handleRequest(req, res) {
     const userKey = String(bodyUserKey || headerUserKey || 'anon').trim();
     const isAllowedAdminCaller =
       userKey === `tg_${ADMIN_TELEGRAM_ID}` ||
-      Boolean(body?.adminUnlock) ||
       !process.env.RENDER;
     if (!isAllowedAdminCaller) {
       res.writeHead(403, { 'Content-Type': 'application/json' });
