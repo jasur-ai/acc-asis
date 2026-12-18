@@ -768,6 +768,8 @@ function resolveCanonicalRegistryKey(db, { telegramId = '', phoneNumber = '', us
   return '';
 }
 
+const adminNotifiedNewUsersSet = new Set();
+
 function upsertUserRegistry(db, patch = {}) {
   if (!db) return null;
   if (!db.userRegistry || typeof db.userRegistry !== 'object') db.userRegistry = {};
@@ -841,6 +843,7 @@ function upsertUserRegistry(db, patch = {}) {
         totalMessagesRead: (prev.totalMessagesRead || 0) + (aliasRec.totalMessagesRead || 0),
         totalInsightsFound: Math.max(prev.totalInsightsFound || 0, aliasRec.totalInsightsFound || 0),
         userKeys: Array.from(new Set([...(prev.userKeys || []), ...(aliasRec.userKeys || [])])),
+        adminNotifiedNewUser: Boolean(prev.adminNotifiedNewUser || aliasRec.adminNotifiedNewUser),
         savedPrefs: mergedSavedPrefs,
       };
       delete db.userRegistry[aliasKey];
@@ -901,10 +904,78 @@ function upsertUserRegistry(db, patch = {}) {
     firstSeenAt: Math.min(prev.firstSeenAt || now, patch.firstSeenAt || now),
     lastSeenAt: Math.max(prev.lastSeenAt || 0, patch.lastSeenAt || now),
     isAdmin: Boolean(prev.isAdmin || tgId === ADMIN_TELEGRAM_ID),
+    adminNotifiedNewUser: Boolean(prev.adminNotifiedNewUser || patch.adminNotifiedNewUser),
     savedPrefs: patch.savedPrefs || prev.savedPrefs || null,
   };
 
   return db.userRegistry[canonKey];
+}
+
+function hasExistingUserRecord(db, { telegramId = '', userKey = '', phoneNumber = '' } = {}) {
+  if (!db) return false;
+  const tgId = String(telegramId || '').replace(/^tg_/, '').trim();
+  const canonKey = resolveCanonicalRegistryKey(db, { telegramId: tgId, phoneNumber, userKey });
+  if (canonKey && db.userRegistry?.[canonKey]) return true;
+  if (tgId && db.botVisitors?.[tgId]) return true;
+  if (userKey && db.users?.[userKey]) return true;
+  if (tgId && db.users?.[`tg_${tgId}`]) return true;
+  return false;
+}
+
+async function notifyAdminIfNewUser(db, regEntry, { source = 'Mini App', tgBase = '' } = {}) {
+  const canonId = String(regEntry?.canonicalId || '').trim();
+  if (!canonId) return false;
+  if (regEntry.adminNotifiedNewUser || adminNotifiedNewUsersSet.has(canonId)) return false;
+  if (regEntry.isAdmin || String(regEntry.telegramId || '') === ADMIN_TELEGRAM_ID) return false;
+  if (canonId.startsWith('anon_') || canonId.includes('demo')) return false;
+
+  const resolvedTgBase = tgBase || (BOT_TOKEN ? `https://api.telegram.org/bot${BOT_TOKEN}` : '');
+  if (!resolvedTgBase) return false;
+
+  adminNotifiedNewUsersSet.add(canonId);
+  regEntry.adminNotifiedNewUser = true;
+  if (db?.userRegistry?.[canonId]) {
+    db.userRegistry[canonId].adminNotifiedNewUser = true;
+  }
+  saveAllUsersDb(db);
+
+  const totalUsers = Object.keys(db?.userRegistry || {}).length;
+  const cleanUsername = String(regEntry.username || '').replace(/^@/, '').trim();
+  const safeName = escapeTgHtml(regEntry.firstName || 'Foydalanuvchi');
+  const idDisplay = escapeTgHtml(regEntry.telegramId || canonId);
+
+  const text = [
+    `<b>Yangi foydalanuvchi qo‘shildi</b>`,
+    ``,
+    `• <b>Ism:</b> ${safeName}`,
+    `• <b>Username:</b> ${cleanUsername ? `@${escapeTgHtml(cleanUsername)}` : 'Ko‘rsatilmagan'}`,
+    `• <b>ID:</b> <code>${idDisplay}</code>`,
+    `• <b>Manba:</b> ${escapeTgHtml(source)}`,
+    `• <b>Jami foydalanuvchilar:</b> ${totalUsers} kishi`,
+  ].join('\n');
+
+  const inlineKeyboard = [[{ text: 'Statistikani ochish (Mini App)', web_app: { url: PUBLIC_MINI_APP_URL } }]];
+  if (cleanUsername) {
+    inlineKeyboard.push([{ text: 'Foydalanuvchi profili', url: `https://t.me/${cleanUsername}` }]);
+  }
+
+  try {
+    await tgApiCall(
+      resolvedTgBase,
+      'sendMessage',
+      {
+        chat_id: ADMIN_TELEGRAM_ID,
+        text,
+        parse_mode: 'HTML',
+        disable_web_page_preview: true,
+        reply_markup: { inline_keyboard: inlineKeyboard },
+      },
+      8000
+    );
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function recordAnalyticsEvent(db, ev = {}) {
@@ -1071,9 +1142,10 @@ function recordAnalyticsEvent(db, ev = {}) {
 }
 
 function recordBotVisitor(fromUser) {
-  if (!fromUser || !fromUser.id) return { startsCount: 1, isFirstStart: true };
+  if (!fromUser || !fromUser.id) return { startsCount: 1, isFirstStart: true, isBrandNewUser: false, regEntry: null };
   const db = loadAllUsersDb();
   const id = String(fromUser.id);
+  const existedBefore = hasExistingUserRecord(db, { telegramId: id, userKey: `tg_${id}` });
   const prev = db.botVisitors[id] || {};
   const prevCount = Number(prev.startsCount || 0);
   const nextCount = prevCount + 1;
@@ -1086,7 +1158,7 @@ function recordBotVisitor(fromUser) {
     lastSeenAt: Date.now(),
     startsCount: nextCount,
   };
-  upsertUserRegistry(db, {
+  const regEntry = upsertUserRegistry(db, {
     telegramId: id,
     userKey: `tg_${id}`,
     firstName: fullName,
@@ -1100,6 +1172,8 @@ function recordBotVisitor(fromUser) {
   return {
     ...db.botVisitors[id],
     isFirstStart: prevCount === 0,
+    isBrandNewUser: !existedBefore,
+    regEntry,
   };
 }
 
@@ -2709,6 +2783,10 @@ async function handleBotUpdate(tgBase, upd) {
       const visitor = recordBotVisitor(msg.from);
       const forceFirst = arg === 'first' || arg === 'full' || arg === 'intro';
 
+      if (visitor.isBrandNewUser && visitor.regEntry) {
+        notifyAdminIfNewUser(loadAllUsersDb(), visitor.regEntry, { source: 'Bot (/start)', tgBase }).catch(() => {});
+      }
+
       if (visitor.isFirstStart || forceFirst) {
         await sendFullWelcomeWithPhoto(tgBase, chatId, safeName, guideReplyMarkup, isSenderAdmin);
       }
@@ -3976,8 +4054,10 @@ async function handleRequest(req, res) {
     const isCallerAdmin = checkIsAdminRecord(callerKey, savedRec);
     const shared = getSharedAdminFeedData(db, { includePrivate: isCallerAdmin });
     const tgId = callerKey.startsWith('tg_') ? callerKey.slice(3) : String(savedRec?.session?.telegramId || '');
+    const existedBeforeFeed = hasExistingUserRecord(db, { telegramId: tgId, userKey: callerKey });
+    let feedRegEntry = null;
     if (callerKey && !callerKey.startsWith('anon_')) {
-      upsertUserRegistry(db, {
+      feedRegEntry = upsertUserRegistry(db, {
         userKey: callerKey,
         telegramId: tgId,
         hasUsedMiniApp: true,
@@ -3985,6 +4065,9 @@ async function handleRequest(req, res) {
         lastSeenAt: Date.now(),
       });
       saveAllUsersDb(db);
+      if (!existedBeforeFeed && feedRegEntry) {
+        notifyAdminIfNewUser(db, feedRegEntry, { source: tgId ? 'Telegram Mini App' : 'Web Brauzer' }).catch(() => {});
+      }
     }
     const canonKey = resolveCanonicalRegistryKey(db, { telegramId: tgId, userKey: callerKey });
     const regPrefs = canonKey && db.userRegistry?.[canonKey]?.savedPrefs ? db.userRegistry[canonKey].savedPrefs : null;
@@ -4206,8 +4289,10 @@ async function handleRequest(req, res) {
       const shared = getSharedAdminFeedData(pubDb, { includePrivate: false });
       const tgIdPub = userKey.startsWith('tg_') ? userKey.slice(3) : '';
       const canonPub = resolveCanonicalRegistryKey(pubDb, { telegramId: tgIdPub, userKey });
+      const existedBeforePub = hasExistingUserRecord(pubDb, { telegramId: tgIdPub, userKey });
+      let pubRegEntry = null;
       if (userKey && !userKey.startsWith('anon_')) {
-        upsertUserRegistry(pubDb, {
+        pubRegEntry = upsertUserRegistry(pubDb, {
           userKey,
           telegramId: tgIdPub,
           firstName: body?.firstName || '',
@@ -4236,6 +4321,9 @@ async function handleRequest(req, res) {
         });
       }
       saveAllUsersDb(pubDb);
+      if (!existedBeforePub && pubRegEntry) {
+        notifyAdminIfNewUser(pubDb, pubRegEntry, { source: tgIdPub ? 'Telegram Mini App' : 'Web Brauzer' }).catch(() => {});
+      }
       const savedPubRec = pubDb.users?.[userKey] || pubDb.users?.[`tg_${tgIdPub}`] || null;
       res.writeHead(200, { 'Content-Type': 'application/json' });
       return res.end(
@@ -4905,7 +4993,8 @@ async function handleRequest(req, res) {
       .trim();
 
     const db = loadAllUsersDb();
-    recordAnalyticsEvent(db, {
+    const existedBeforeEv = hasExistingUserRecord(db, { telegramId: tgId, userKey });
+    const evRegEntry = recordAnalyticsEvent(db, {
       ...body,
       userKey,
       telegramId: tgId,
@@ -4913,6 +5002,9 @@ async function handleRequest(req, res) {
       username: body?.username || saved?.session?.username || '',
     });
     saveAllUsersDb(db);
+    if (!existedBeforeEv && evRegEntry) {
+      notifyAdminIfNewUser(db, evRegEntry, { source: tgId ? 'Telegram Mini App' : 'Web Brauzer' }).catch(() => {});
+    }
 
     res.writeHead(200, { 'Content-Type': 'application/json' });
     return res.end(JSON.stringify({ ok: true }));
