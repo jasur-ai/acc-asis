@@ -1647,11 +1647,11 @@ async function tgApiCall(tgBase, method, payload = null, timeoutMs = 10000) {
 // ANIMATSIYALI V0.0.1 TAQDIMOT GIF (Zero-dependency Pure-JS GIF89a) + /cast ENGINE
 // ============================================================================
 const RELEASE_GIF_PALETTE = [
-  0xf8fafc, // 0: bg
+  0xf4f6fa, // 0: bg (clean soft light)
   0xffffff, // 1: surface
-  0xf1f5f9, // 2: surface-alt
-  0xe2e8f0, // 3: border
-  0xcbd5e1, // 4: border-strong
+  0xeef2f7, // 2: surface-alt
+  0xdbe3ef, // 3: border / soft shadow
+  0xc3d0e3, // 4: border-strong
   0x0f172a, // 5: ink-dark
   0x334155, // 6: ink-mid
   0x64748b, // 7: muted
@@ -1726,14 +1726,19 @@ const GIF_FONT_5X7 = {
   '/': [1, 2, 2, 4, 8, 8, 16],
   '+': [0, 4, 4, 31, 4, 4, 0],
   '!': [4, 4, 4, 4, 4, 0, 4],
+  '?': [14, 17, 1, 2, 4, 0, 4],
   "'": [4, 4, 8, 0, 0, 0, 0],
   '(': [2, 4, 8, 8, 8, 4, 2],
   ')': [8, 4, 2, 2, 2, 4, 8],
+  '>': [16, 8, 4, 2, 4, 8, 16],
   '*': [0, 0, 14, 14, 14, 0, 0],
   '&': [12, 18, 20, 8, 21, 18, 13],
+  '@': [14, 17, 23, 21, 23, 16, 14],
+  '#': [10, 10, 31, 10, 31, 10, 10],
+  '%': [24, 25, 2, 4, 8, 19, 3],
 };
 
-function encodeGif89a(width, height, frames, palette) {
+function createGif89aEncoder(width, height, palette) {
   const chunks = [];
   const header = Buffer.alloc(13 + 32 * 3 + 19);
   header.write('GIF89a', 0, 'ascii');
@@ -1765,14 +1770,15 @@ function encodeGif89a(width, height, frames, palette) {
   chunks.push(header);
 
   const lzwTable = new Int32Array(4096 * 32);
+  const subBuf = Buffer.allocUnsafe(256);
 
-  for (const frame of frames) {
+  const addFrame = (px, delayCs = 16) => {
     const gce = Buffer.alloc(19);
     gce[0] = 0x21;
     gce[1] = 0xf9;
     gce[2] = 0x04;
     gce[3] = 0x04; // disposal 1
-    gce.writeUInt16LE(frame.delayCs || 14, 4);
+    gce.writeUInt16LE(delayCs, 4);
     gce[6] = 0x00;
     gce[7] = 0x00;
     // Image Descriptor
@@ -1792,21 +1798,30 @@ function encodeGif89a(width, height, frames, palette) {
     let nextCode = eoiCode + 1;
     lzwTable.fill(-1);
 
-    const packedBytes = [];
+    let subLen = 0;
     let curByte = 0;
     let curBits = 0;
+
+    const pushByte = (b) => {
+      subBuf[++subLen] = b;
+      if (subLen === 255) {
+        subBuf[0] = 255;
+        chunks.push(Buffer.from(subBuf));
+        subLen = 0;
+      }
+    };
+
     const writeBits = (code, bits) => {
       curByte |= code << curBits;
       curBits += bits;
       while (curBits >= 8) {
-        packedBytes.push(curByte & 0xff);
+        pushByte(curByte & 0xff);
         curByte >>= 8;
         curBits -= 8;
       }
     };
 
     writeBits(clearCode, codeSize);
-    const px = frame.pixels;
     let prefix = px[0] & 31;
 
     for (let i = 1; i < px.length; i++) {
@@ -1834,23 +1849,21 @@ function encodeGif89a(width, height, frames, palette) {
 
     writeBits(prefix, codeSize);
     writeBits(eoiCode, codeSize);
-    if (curBits > 0) packedBytes.push(curByte & 0xff);
+    if (curBits > 0) pushByte(curByte & 0xff);
 
-    // Emit GIF sub-blocks (max 255 bytes each) + block terminator 0x00
-    const subChunks = [];
-    for (let off = 0; off < packedBytes.length; off += 255) {
-      const len = Math.min(255, packedBytes.length - off);
-      const blk = Buffer.allocUnsafe(len + 1);
-      blk[0] = len;
-      for (let j = 0; j < len; j++) blk[j + 1] = packedBytes[off + j];
-      subChunks.push(blk);
+    if (subLen > 0) {
+      subBuf[0] = subLen;
+      chunks.push(Buffer.from(subBuf.subarray(0, subLen + 1)));
     }
-    subChunks.push(Buffer.from([0x00]));
-    chunks.push(Buffer.concat(subChunks));
-  }
+    chunks.push(Buffer.from([0x00]));
+  };
 
-  chunks.push(Buffer.from([0x3b]));
-  return Buffer.concat(chunks);
+  const finish = () => {
+    chunks.push(Buffer.from([0x3b]));
+    return Buffer.concat(chunks);
+  };
+
+  return { addFrame, finish };
 }
 
 let cachedReleaseGifBuffer = null;
@@ -1860,173 +1873,286 @@ const pendingCastMap = new Map();
 function getReleaseV001GifBuffer() {
   if (cachedReleaseGifBuffer) return cachedReleaseGifBuffer;
 
-  const W = 480;
-  const H = 280;
+  const W = 1280;
+  const H = 720;
+  const px = new Uint8Array(W * H);
+  const enc = createGif89aEncoder(W, H, RELEASE_GIF_PALETTE);
 
-  const makeCanvas = (bg = 0) => {
-    const px = new Uint8Array(W * H);
-    px.fill(bg);
-    const fillRect = (x, y, w, h, col) => {
-      const x0 = Math.max(0, Math.round(x));
-      const y0 = Math.max(0, Math.round(y));
-      const x1 = Math.min(W, Math.round(x + w));
-      const y1 = Math.min(H, Math.round(y + h));
-      for (let ry = y0; ry < y1; ry++) {
-        px.fill(col, ry * W + x0, ry * W + x1);
-      }
-    };
-    const drawRoundBox = (x, y, w, h, fillCol, borderCol = -1) => {
-      const x0 = Math.round(x);
-      const y0 = Math.round(y);
-      const rw = Math.round(w);
-      const rh = Math.round(h);
-      if (rw < 4 || rh < 4) return;
-      if (fillCol < 0) {
-        if (borderCol >= 0) {
-          fillRect(x0 + 1, y0, rw - 2, 2, borderCol);
-          fillRect(x0 + 1, y0 + rh - 2, rw - 2, 2, borderCol);
-          fillRect(x0, y0 + 1, 2, rh - 2, borderCol);
-          fillRect(x0 + rw - 2, y0 + 1, 2, rh - 2, borderCol);
-        }
-        return;
-      }
-      if (borderCol >= 0) {
-        fillRect(x0 + 2, y0, rw - 4, rh, borderCol);
-        fillRect(x0, y0 + 2, rw, rh - 4, borderCol);
-        fillRect(x0 + 1, y0 + 1, rw - 2, rh - 2, borderCol);
-        fillRect(x0 + 2, y0 + 1, rw - 4, rh - 2, fillCol);
-        fillRect(x0 + 1, y0 + 2, rw - 2, rh - 4, fillCol);
-      } else {
-        fillRect(x0 + 2, y0, rw - 4, rh, fillCol);
-        fillRect(x0, y0 + 2, rw, rh - 4, fillCol);
-        fillRect(x0 + 1, y0 + 1, rw - 2, rh - 2, fillCol);
-      }
-    };
-    const drawText = (str, x, y, col, scale = 1) => {
-      const clean = String(str || '')
-        .toUpperCase()
-        .replace(/[‘’`ʻʼ]/g, "'")
-        .replace(/[•·]/g, '*');
-      let cx = Math.round(x);
-      const cy = Math.round(y);
-      for (let i = 0; i < clean.length; i++) {
-        const glyph = GIF_FONT_5X7[clean[i]] || GIF_FONT_5X7[' '];
-        for (let row = 0; row < 7; row++) {
-          const bits = glyph[row];
-          if (!bits) continue;
-          for (let colBit = 0; colBit < 5; colBit++) {
-            if ((bits >> (4 - colBit)) & 1) {
-              fillRect(cx + colBit * scale, cy + row * scale, scale, scale, col);
-            }
-          }
-        }
-        cx += 6 * scale;
-      }
-    };
-    const textWidth = (str, scale = 1) => Math.max(0, String(str || '').length * 6 * scale - scale);
-    const drawCentered = (str, cx, y, col, scale = 1) => {
-      drawText(str, cx - textWidth(str, scale) / 2, y, col, scale);
-    };
-    const drawBrandHeader = (badgeCount = 0, stepProgress = 1) => {
-      fillRect(0, 0, W, 38, 1);
-      fillRect(0, 38, W, 1, 3);
-      drawRoundBox(14, 7, 24, 24, 9);
-      drawText('A', 21, 12, 1, 2);
-      drawText('ACC.ASIS', 44, 13, 5, 2);
-      fillRect(140, 12, 34, 15, 11);
-      drawRoundBox(140, 11, 38, 16, 11, 12);
-      drawText('V0.0.1', 145, 16, 9, 1);
+  const clear = (bg = 0) => px.fill(bg);
 
-      drawRoundBox(258, 9, 64, 20, 2, 3);
-      drawText('KALENDAR', 266, 16, 5, 1);
-
-      drawRoundBox(328, 9, 76, 20, badgeCount > 0 ? 11 : 2, badgeCount > 0 ? 9 : 3);
-      drawText(`ESLATMA ${badgeCount}`, 335, 16, badgeCount > 0 ? 9 : 5, 1);
-
-      drawRoundBox(410, 9, 56, 20, 2, 3);
-      drawText('PROFIL', 420, 16, 5, 1);
-
-      fillRect(0, 37, Math.round(W * stepProgress), 2, 9);
-    };
-
-    return { px, fillRect, drawRoundBox, drawText, drawCentered, drawBrandHeader };
+  const fillRect = (x, y, w, h, col) => {
+    const x0 = Math.max(0, Math.round(x));
+    const y0 = Math.max(0, Math.round(y));
+    const x1 = Math.min(W, Math.round(x + w));
+    const y1 = Math.min(H, Math.round(y + h));
+    if (x1 <= x0 || y1 <= y0) return;
+    for (let ry = y0; ry < y1; ry++) {
+      px.fill(col, ry * W + x0, ry * W + x1);
+    }
   };
 
-  const frames = [];
+  const drawCircle = (cx, cy, r, fillCol, strokeCol = -1, strokeW = 2) => {
+    const icx = Math.round(cx);
+    const icy = Math.round(cy);
+    const ir = Math.max(1, Math.round(r));
+    const r2 = ir * ir;
+    const innerR = Math.max(0, ir - strokeW);
+    const innerR2 = innerR * innerR;
+    const yMin = Math.max(0, icy - ir);
+    const yMax = Math.min(H - 1, icy + ir);
+    const xMin = Math.max(0, icx - ir);
+    const xMax = Math.min(W - 1, icx + ir);
+    for (let py = yMin; py <= yMax; py++) {
+      const dy = py - icy;
+      const dy2 = dy * dy;
+      const rowOff = py * W;
+      for (let pxPos = xMin; pxPos <= xMax; pxPos++) {
+        const dx = pxPos - icx;
+        const d2 = dx * dx + dy2;
+        if (d2 <= r2) {
+          if (strokeCol >= 0 && d2 >= innerR2) px[rowOff + pxPos] = strokeCol;
+          else if (fillCol >= 0) px[rowOff + pxPos] = fillCol;
+        }
+      }
+    }
+  };
 
-  // SCENE 1 (9 frames): Hero Reveal — "acc.asis v0.0.1 • Akkaunt ulash shart emas"
-  for (let f = 0; f < 9; f++) {
-    const c = makeCanvas(0);
-    c.drawRoundBox(18, 16, W - 36, H - 32, 1, 3);
-    c.fillRect(18, 16, W - 36, 4, 9);
+  const drawRoundedRect = (x, y, w, h, radius, fillCol, borderCol = -1, borderW = 2) => {
+    const x0 = Math.round(x);
+    const y0 = Math.round(y);
+    const rw = Math.round(w);
+    const rh = Math.round(h);
+    if (rw < 4 || rh < 4) return;
+    const r = Math.max(0, Math.min(Math.round(radius), Math.floor(rw / 2), Math.floor(rh / 2)));
+    const bw = borderCol >= 0 ? Math.max(1, Math.round(borderW)) : 0;
+    const rOut2 = r * r;
+    const rIn = Math.max(0, r - bw);
+    const rIn2 = rIn * rIn;
 
-    c.drawRoundBox(162, 36, 156, 22, 11, 12);
-    c.drawCentered('ACC.ASIS * V0.0.1', W / 2, 43, 9, 1);
+    const yStart = Math.max(0, y0);
+    const yEnd = Math.min(H - 1, y0 + rh - 1);
+    const xStart = Math.max(0, x0);
+    const xEnd = Math.min(W - 1, x0 + rw - 1);
 
-    const barW = Math.min(260, Math.round(((f + 1) / 5) * 260));
-    c.drawCentered('BARCHA IMKONIYATLAR', W / 2, 74, 5, 2);
-    c.drawCentered('BITTA OCHIQ OQIMDA', W / 2, 95, 9, 2);
-    c.fillRect(W / 2 - barW / 2, 116, barW, 3, 9);
+    for (let py = yStart; py <= yEnd; py++) {
+      const ly = py - y0;
+      const rowOff = py * W;
+      const inTopStrip = ly < r;
+      const inBotStrip = ly >= rh - r;
 
-    if (f >= 2) {
-      const badgeCol = f % 2 === 0 ? 14 : 13;
-      const txtCol = f % 2 === 0 ? 15 : 1;
-      c.drawRoundBox(108, 134, 264, 28, badgeCol, 13);
-      c.drawCentered('ENDI AKKAUNT ULASH SHART EMAS!', W / 2, 144, txtCol, 1);
+      if (!inTopStrip && !inBotStrip) {
+        if (bw > 0) {
+          const isBandTopBot = ly < bw || ly >= rh - bw;
+          if (isBandTopBot) {
+            px.fill(borderCol, rowOff + xStart, rowOff + xEnd + 1);
+          } else {
+            const leftEnd = Math.min(xEnd + 1, x0 + bw);
+            const rightStart = Math.max(xStart, x0 + rw - bw);
+            if (xStart < leftEnd) px.fill(borderCol, rowOff + xStart, rowOff + leftEnd);
+            if (fillCol >= 0 && leftEnd < rightStart) px.fill(fillCol, rowOff + leftEnd, rowOff + rightStart);
+            if (rightStart <= xEnd) px.fill(borderCol, rowOff + rightStart, rowOff + xEnd + 1);
+          }
+        } else if (fillCol >= 0) {
+          px.fill(fillCol, rowOff + xStart, rowOff + xEnd + 1);
+        }
+        continue;
+      }
+
+      const cyCorner = inTopStrip ? r : rh - r - 1;
+      const dy = ly - cyCorner;
+      const dy2 = dy * dy;
+
+      for (let pxPos = xStart; pxPos <= xEnd; pxPos++) {
+        const lx = pxPos - x0;
+        let dx = 0;
+        if (lx < r) dx = r - lx;
+        else if (lx >= rw - r) dx = lx - (rw - r - 1);
+
+        const d2 = dx * dx + dy2;
+        if (dx > 0 && d2 > rOut2) continue;
+
+        if (bw > 0) {
+          const isBorder =
+            (dx === 0 && (ly < bw || ly >= rh - bw)) ||
+            (dx > 0 && d2 >= rIn2) ||
+            lx < bw ||
+            lx >= rw - bw;
+          if (isBorder) {
+            px[rowOff + pxPos] = borderCol;
+          } else if (fillCol >= 0) {
+            px[rowOff + pxPos] = fillCol;
+          }
+        } else if (fillCol >= 0) {
+          px[rowOff + pxPos] = fillCol;
+        }
+      }
+    }
+  };
+
+  const drawShadowCard = (x, y, w, h, radius, fillCol, borderCol = 3, borderW = 2) => {
+    drawRoundedRect(x, y + 4, w, h, radius, 3, -1, 0);
+    drawRoundedRect(x, y, w, h, radius, fillCol, borderCol, borderW);
+  };
+
+  const drawLine = (x0, y0, x1, y1, col, thickness = 3) => {
+    const steps = Math.max(Math.abs(x1 - x0), Math.abs(y1 - y0), 1);
+    const half = Math.floor(thickness / 2);
+    for (let i = 0; i <= steps; i++) {
+      const pxPos = Math.round(x0 + ((x1 - x0) * i) / steps);
+      const pyPos = Math.round(y0 + ((y1 - y0) * i) / steps);
+      fillRect(pxPos - half, pyPos - half, thickness, thickness, col);
+    }
+  };
+
+  const drawSearchIcon = (cx, cy, r, col) => {
+    drawCircle(cx, cy, r, -1, col, 3);
+    drawLine(cx + Math.round(r * 0.65), cy + Math.round(r * 0.65), cx + r + 7, cy + r + 7, col, 3);
+  };
+
+  const drawCheckIcon = (cx, cy, size, col) => {
+    drawLine(cx - size, cy, cx - Math.round(size * 0.25), cy + Math.round(size * 0.75), col, 3);
+    drawLine(cx - Math.round(size * 0.25), cy + Math.round(size * 0.75), cx + size, cy - Math.round(size * 0.75), col, 3);
+  };
+
+  const drawText = (str, x, y, col, scale = 2, bold = false) => {
+    const clean = String(str || '')
+      .toUpperCase()
+      .replace(/[‘’`ʻʼ]/g, "'")
+      .replace(/[•·]/g, '*');
+    const step = 6 * scale + (bold ? 1 : 0);
+    const dotW = scale + (bold ? 1 : 0);
+    let cx = Math.round(x);
+    const cy = Math.round(y);
+    for (let i = 0; i < clean.length; i++) {
+      const glyph = GIF_FONT_5X7[clean[i]] || GIF_FONT_5X7[' '];
+      for (let row = 0; row < 7; row++) {
+        const bits = glyph[row];
+        if (!bits) continue;
+        for (let colBit = 0; colBit < 5; colBit++) {
+          if ((bits >> (4 - colBit)) & 1) {
+            fillRect(cx + colBit * scale, cy + row * scale, dotW, scale, col);
+          }
+        }
+      }
+      cx += step;
+    }
+  };
+
+  const textWidth = (str, scale = 2, bold = false) => {
+    const len = String(str || '').length;
+    if (len === 0) return 0;
+    const step = 6 * scale + (bold ? 1 : 0);
+    const trail = scale + (bold ? 1 : 0);
+    return len * step - trail;
+  };
+
+  const drawCentered = (str, cx, y, col, scale = 2, bold = false) => {
+    drawText(str, cx - textWidth(str, scale, bold) / 2, y, col, scale, bold);
+  };
+
+  const drawBrandHeader = (badgeCount = 0, stepProgress = 1) => {
+    fillRect(0, 0, W, 86, 1);
+    fillRect(0, 86, W, 2, 3);
+    drawRoundedRect(36, 17, 52, 52, 14, 9, -1, 0);
+    drawCentered('A', 62, 33, 1, 3, true);
+    drawText('ACC.ASIS', 104, 33, 5, 3, true);
+    drawRoundedRect(264, 27, 94, 32, 10, 11, 12, 2);
+    drawCentered('V0.0.1', 311, 36, 9, 2, true);
+
+    drawRoundedRect(792, 22, 144, 42, 12, 2, 3, 2);
+    drawCentered('KALENDAR', 864, 36, 5, 2, true);
+
+    drawRoundedRect(950, 22, 160, 42, 12, badgeCount > 0 ? 11 : 2, badgeCount > 0 ? 9 : 3, 2);
+    drawCentered(`ESLATMA ${badgeCount}`, 1030, 36, badgeCount > 0 ? 9 : 5, 2, true);
+
+    drawRoundedRect(1124, 22, 120, 42, 12, 2, 3, 2);
+    drawCentered('PROFIL', 1184, 36, 5, 2, true);
+
+    fillRect(0, 84, Math.round(W * stepProgress), 4, 9);
+  };
+
+  // SCENE 1 (7 frames): HD Hero Reveal — "acc.asis v0.0.1 • Akkaunt ulash shart emas"
+  for (let f = 0; f < 7; f++) {
+    clear(0);
+    drawShadowCard(48, 36, W - 96, H - 72, 24, 1, 3, 2);
+    fillRect(48, 36, W - 96, 10, 9);
+
+    drawRoundedRect(468, 76, 344, 44, 14, 11, 12, 2);
+    drawCentered('ACC.ASIS * V0.0.1', W / 2, 91, 9, 2, true);
+
+    drawCentered('BARCHA IMKONIYATLAR', W / 2, 152, 5, 5, true);
+    drawCentered('BITTA OCHIQ OQIMDA', W / 2, 206, 9, 5, true);
+
+    const barW = Math.min(620, Math.round(((f + 1) / 4) * 620));
+    fillRect(W / 2 - barW / 2, 262, barW, 6, 9);
+
+    if (f >= 1) {
+      const alt = f >= 2 && f % 2 === 0;
+      const badgeBg = alt ? 13 : 14;
+      const txtCol = alt ? 1 : 15;
+      drawRoundedRect(240, 298, 800, 66, 18, badgeBg, 13, 3);
+      drawCircle(292, 331, 18, alt ? 1 : 13, -1, 0);
+      drawCheckIcon(292, 331, 9, alt ? 13 : 1);
+      drawCentered('ENDI AKKAUNT ULASH SHART EMAS!', W / 2 + 16, 321, txtCol, 3, true);
     }
 
     const pills = [
-      { label: "5 YO'NALISH", sub: 'TADBIR * GRANT', bg: 11, bd: 12, col: 9 },
-      { label: 'AQLLI QIDIRUV', sub: 'SANA * MAVZU', bg: 25, bd: 24, col: 24 },
-      { label: 'KALENDAR', sub: 'BOT ESLATMA', bg: 14, bd: 13, col: 15 },
+      { label: "5 YO'NALISH", sub: 'TADBIR * GRANT * TANLOV', bg: 11, bd: 12, col: 9 },
+      { label: 'AQLLI QIDIRUV', sub: 'HACKATHON * SANA * MAVZU', bg: 25, bd: 24, col: 24 },
+      { label: 'KALENDAR & BOT', sub: 'MUDDATDAN OLDIN ESLATMA', bg: 14, bd: 13, col: 15 },
     ];
     for (let i = 0; i < pills.length; i++) {
-      if (f < i + 3) continue;
-      const px0 = 36 + i * 140;
-      const py0 = f === i + 3 ? 192 : 182;
+      if (f < i + 2) continue;
+      const px0 = 88 + i * 376;
+      const py0 = f === i + 2 ? 434 : 416;
       const p = pills[i];
-      c.drawRoundBox(px0, py0, 128, 52, p.bg, p.bd);
-      c.drawCentered(p.label, px0 + 64, py0 + 15, p.col, 1);
-      c.drawCentered(p.sub, px0 + 64, py0 + 31, 6, 1);
+      drawShadowCard(px0, py0, 352, 168, 20, 1, 3, 2);
+      drawRoundedRect(px0 + 24, py0 + 26, 304, 54, 14, p.bg, p.bd, 2);
+      drawCentered(p.label, px0 + 176, py0 + 43, p.col, 3, true);
+      drawCentered(p.sub, px0 + 176, py0 + 112, 6, 2, false);
     }
 
-    frames.push({ pixels: c.px, delayCs: f === 8 ? 44 : 15 });
+    enc.addFrame(px, f === 6 ? 58 : 16);
   }
 
-  // SCENE 2 (11 frames): Live App — Typing Search + Tabs + Deadline vs Event Date Cards
+  // SCENE 2 (9 frames): HD Live App UI — Search + Quick Chips + Feed Cards
   const searchQuery = 'HACKATHON';
-  for (let f = 0; f < 11; f++) {
-    const c = makeCanvas(0);
-    c.drawBrandHeader(0, (f + 1) / 11);
+  for (let f = 0; f < 9; f++) {
+    clear(0);
+    drawBrandHeader(0, (f + 1) / 9);
 
     // Search + Filter Panel
-    c.drawRoundBox(14, 48, 452, 54, 1, 3);
-    c.drawRoundBox(22, 55, 294, 22, 2, 3);
+    drawShadowCard(36, 106, 1208, 134, 20, 1, 3, 2);
+    drawRoundedRect(56, 124, 736, 50, 14, 2, 3, 2);
+    drawSearchIcon(84, 149, 10, 7);
     const typedLen = Math.min(searchQuery.length, f + 1);
-    const typedStr = searchQuery.slice(0, typedLen) + (f % 2 === 0 ? 'I' : '');
-    c.drawText('Q:', 30, 62, 7, 1);
-    c.drawText(typedStr, 46, 62, 5, 1);
-
-    c.drawRoundBox(322, 55, 68, 22, 2, 3);
-    c.drawCentered('BARCHA VAQT', 356, 62, 6, 1);
-    c.drawRoundBox(396, 55, 62, 22, 9);
-    c.drawCentered('YANGILASH', 427, 62, 1, 1);
-
-    // 5 Module tabs
-    const tabs = ['BARCHASI', 'TADBIRLAR', 'ILMIY', 'GRANT', 'MUSOBAQA'];
-    let tx = 22;
-    for (let ti = 0; ti < tabs.length; ti++) {
-      const tw = tabs[ti].length * 6 + 14;
-      const active = (f >= 6 && ti === 4) || (f < 6 && ti === 0);
-      c.drawRoundBox(tx, 82, tw, 15, active ? 9 : 2, active ? 9 : 3);
-      c.drawText(tabs[ti], tx + 7, 86, active ? 1 : 6, 1);
-      tx += tw + 6;
+    const typedStr = searchQuery.slice(0, typedLen);
+    drawText(typedStr, 114, 139, 5, 3, true);
+    if (f % 2 === 0) {
+      fillRect(114 + textWidth(typedStr, 3, true) + 6, 136, 3, 26, 9);
     }
 
-    // Feed Cards showing Deadline vs O'tadigan kun separation
+    drawRoundedRect(808, 124, 210, 50, 14, 2, 3, 2);
+    drawCentered('BARCHA VAQT', 913, 142, 6, 2, true);
+    drawRoundedRect(1032, 124, 192, 50, 14, 9, -1, 0);
+    drawCentered('YANGILASH', 1128, 142, 1, 2, true);
+
+    const tabs = ['BARCHASI', 'HACKATHON', 'IDEATHON', 'ILMIY', 'GRANT', 'MUSOBAQA'];
+    let tx = 56;
+    for (let ti = 0; ti < tabs.length; ti++) {
+      const tw = textWidth(tabs[ti], 2, true) + 34;
+      const active = (f >= 5 && ti === 1) || (f < 5 && ti === 0);
+      drawRoundedRect(tx, 188, tw, 36, 10, active ? 9 : 2, active ? 9 : 3, 2);
+      drawCentered(tabs[ti], tx + tw / 2, 199, active ? 1 : 6, 2, true);
+      tx += tw + 14;
+    }
+
     const cards = [
       {
         badge: 'HACKATHON',
+        badgeBg: 11,
+        badgeBd: 12,
+        badgeCol: 9,
         title: 'AI & FINTECH OPEN HACKATHON 2026',
         chips: [
           { txt: 'DEADLINE: 25-NOY', bg: 17, bd: 16, col: 18 },
@@ -2034,10 +2160,12 @@ function getReleaseV001GifBuffer() {
         ],
         days: '12 KUN',
         dayCol: 19,
-        btn: 'ESLATMA',
       },
       {
         badge: 'MAQOLA',
+        badgeBg: 14,
+        badgeBd: 13,
+        badgeCol: 15,
         title: 'RESPUBLIKA ILMIY KONFERENSIYASI',
         chips: [
           { txt: 'DEADLINE: 30-NOY', bg: 17, bd: 16, col: 18 },
@@ -2045,10 +2173,12 @@ function getReleaseV001GifBuffer() {
         ],
         days: '17 KUN',
         dayCol: 7,
-        btn: 'ESLATMA',
       },
       {
         badge: 'GRANT',
+        badgeBg: 25,
+        badgeBd: 24,
+        badgeCol: 24,
         title: 'ERASMUS+ XALQARO STIPENDIYA',
         chips: [
           { txt: 'DEADLINE: 10-DEK', bg: 17, bd: 16, col: 18 },
@@ -2056,88 +2186,93 @@ function getReleaseV001GifBuffer() {
         ],
         days: '27 KUN',
         dayCol: 7,
-        btn: 'ESLATMA',
       },
     ];
 
     for (let ci = 0; ci < cards.length; ci++) {
       if (f < ci * 2) continue;
       const card = cards[ci];
-      const slideShift = f === ci * 2 ? 12 : 0;
-      const cy = 110 + ci * 54 + slideShift;
-      c.drawRoundBox(14, cy, 452, 48, 1, 3);
-      c.drawRoundBox(22, cy + 8, 72, 18, 11, 12);
-      c.drawCentered(card.badge, 58, cy + 14, 9, 1);
+      const slideShift = f === ci * 2 ? 18 : 0;
+      const cy = 260 + ci * 148 + slideShift;
+      drawShadowCard(36, cy, 1208, 130, 18, 1, 3, 2);
+      drawRoundedRect(58, cy + 22, 160, 40, 12, card.badgeBg, card.badgeBd, 2);
+      drawCentered(card.badge, 138, cy + 35, card.badgeCol, 2, true);
 
-      c.drawText(card.title, 102, cy + 9, 5, 1);
+      drawText(card.title, 238, cy + 24, 5, 3, true);
 
-      let cx = 102;
+      let cx = 238;
       for (const ch of card.chips) {
-        const cw = ch.txt.length * 6 + 10;
-        c.drawRoundBox(cx, cy + 25, cw, 15, ch.bg, ch.bd);
-        c.drawText(ch.txt, cx + 5, cy + 29, ch.col, 1);
-        cx += cw + 6;
+        const cw = textWidth(ch.txt, 2, false) + 32;
+        drawRoundedRect(cx, cy + 72, cw, 36, 10, ch.bg, ch.bd, 2);
+        drawCentered(ch.txt, cx + cw / 2, cy + 83, ch.col, 2, false);
+        cx += cw + 14;
       }
 
-      c.drawText(card.days, 362, cy + 11, card.dayCol, 1);
-      c.drawRoundBox(404, cy + 12, 54, 22, 2, 3);
-      c.drawCentered(card.btn, 431, cy + 20, 5, 1);
+      drawText(card.days, 962, cy + 58, card.dayCol, 2, true);
+      drawRoundedRect(1064, cy + 38, 156, 54, 14, 2, 3, 2);
+      drawCentered('ESLATMA', 1142, cy + 58, 5, 2, true);
     }
 
-    frames.push({ pixels: c.px, delayCs: f === 10 ? 36 : 16 });
+    enc.addFrame(px, f === 8 ? 50 : 17);
   }
 
-  // SCENE 3 (8 frames): Save Reminder + Personal Preferences + Tavsiya Banner
-  for (let f = 0; f < 8; f++) {
-    const c = makeCanvas(0);
+  // SCENE 3 (6 frames): Reminder Saved + Personal Features + Murojaat + CTA Banner
+  for (let f = 0; f < 6; f++) {
+    clear(0);
     const saved = f >= 2;
-    c.drawBrandHeader(saved ? 1 : 0, 1);
+    drawBrandHeader(saved ? 1 : 0, 1);
 
-    // Highlighted top card
-    c.drawRoundBox(14, 50, 452, 58, 1, saved ? 9 : 3);
-    c.drawRoundBox(22, 60, 72, 18, 11, 12);
-    c.drawCentered('HACKATHON', 58, 66, 9, 1);
-    c.drawText('AI & FINTECH OPEN HACKATHON 2026', 102, 61, 5, 1);
-    c.drawRoundBox(102, 79, 108, 16, 17, 16);
-    c.drawText('DEADLINE: 25-NOY', 108, 84, 18, 1);
-    c.drawRoundBox(216, 79, 134, 16, 11, 12);
-    c.drawText("O'TADIGAN KUN: 18-DEK", 222, 84, 9, 1);
+    drawShadowCard(36, 108, 1208, 148, 22, 1, saved ? 9 : 3, saved ? 3 : 2);
+    drawRoundedRect(58, 132, 160, 40, 12, 11, 12, 2);
+    drawCentered('HACKATHON', 138, 145, 9, 2, true);
+    drawText('AI & FINTECH OPEN HACKATHON 2026', 238, 134, 5, 3, true);
 
-    c.drawRoundBox(396, 66, 62, 24, saved ? 9 : 2, saved ? 9 : 3);
-    c.drawCentered(saved ? 'SAQLANDI' : 'ESLATMA', 427, 75, saved ? 1 : 5, 1);
+    const w1 = textWidth('DEADLINE: 25-NOY', 2, false) + 32;
+    drawRoundedRect(238, 188, w1, 38, 10, 17, 16, 2);
+    drawCentered('DEADLINE: 25-NOY', 238 + w1 / 2, 200, 18, 2, false);
+
+    const w2 = textWidth("O'TADIGAN KUN: 18-DEK", 2, false) + 32;
+    drawRoundedRect(238 + w1 + 14, 188, w2, 38, 10, 11, 12, 2);
+    drawCentered("O'TADIGAN KUN: 18-DEK", 238 + w1 + 14 + w2 / 2, 200, 9, 2, false);
 
     if (f === 1) {
-      // Tap ripple indicator on Eslatma button
-      c.drawRoundBox(392, 62, 70, 32, -1, 19);
+      drawRoundedRect(1018, 142, 212, 80, 20, -1, 19, 4);
+    }
+    drawRoundedRect(1028, 152, 192, 60, 16, saved ? 9 : 2, saved ? 9 : 3, 2);
+    if (saved) {
+      drawCheckIcon(1056, 182, 8, 1);
+      drawText('SAQLANDI', 1080, 175, 1, 2, true);
+    } else {
+      drawCentered('ESLATMA', 1124, 175, 5, 2, true);
     }
 
-    // 3 Feature Mini-Cards
     const feats = [
       { title: 'SHAXSIY PROFIL', sub: "PAPKA & BO'LIM TANLASH", col: 9, bg: 11, bd: 12 },
       { title: 'KANAL TAVSIYA', sub: "YANGI MANBA QO'SHISH", col: 15, bg: 14, bd: 13 },
-      { title: 'BOT ESLATMA', sub: 'MUDDATDAN OLDIN XABAR', col: 21, bg: 20, bd: 19 },
+      { title: 'MUALLIFGA ALOQA', sub: 'PROFIL -> ALOQA * /CONTACT', col: 21, bg: 20, bd: 19 },
     ];
     for (let i = 0; i < feats.length; i++) {
       if (f < i + 1) continue;
-      const fx = 14 + i * 153;
-      const fy = 122;
+      const fx = 36 + i * 411;
+      const fy = 278;
       const ft = feats[i];
-      c.drawRoundBox(fx, fy, 146, 62, 1, 3);
-      c.drawRoundBox(fx + 10, fy + 10, 126, 20, ft.bg, ft.bd);
-      c.drawCentered(ft.title, fx + 73, fy + 17, ft.col, 1);
-      c.drawCentered(ft.sub, fx + 73, fy + 40, 6, 1);
+      drawShadowCard(fx, fy, 386, 172, 20, 1, 3, 2);
+      drawRoundedRect(fx + 24, fy + 26, 338, 56, 14, ft.bg, ft.bd, 2);
+      drawCentered(ft.title, fx + 193, fy + 44, ft.col, 3, true);
+      drawCentered(ft.sub, fx + 193, fy + 114, 6, 2, false);
     }
 
-    // Bottom Callout Banner
-    const bannerY = f < 3 ? 236 : 202;
-    c.drawRoundBox(14, bannerY, 452, 62, 9, 10);
-    c.drawCentered('ACC.ASIS V0.0.1 * LOGINSIZ * SHAXSIY FILTRLAR', W / 2, bannerY + 17, 1, 1);
-    c.drawCentered('HOZIROQ MINI APPNI OCHIB SINAB KORING', W / 2, bannerY + 37, 23, 1);
+    const bannerY = f < 2 ? 500 : 474;
+    drawRoundedRect(36, bannerY, 1208, 206, 24, 9, 10, 3);
+    drawCentered('ACC.ASIS V0.0.1 * LOGINSIZ * SHAXSIY FILTRLAR', W / 2, bannerY + 30, 1, 3, true);
+    drawCentered('HOZIROQ MINI APPNI OCHIB SINAB KORING', W / 2, bannerY + 80, 23, 2, true);
+    drawRoundedRect(460, bannerY + 124, 360, 56, 16, 1, -1, 0);
+    drawCentered('MINI APPNI OCHISH', W / 2, bannerY + 145, 9, 2, true);
 
-    frames.push({ pixels: c.px, delayCs: f === 7 ? 75 : 18 });
+    enc.addFrame(px, f === 5 ? 85 : 20);
   }
 
-  cachedReleaseGifBuffer = encodeGif89a(W, H, frames, RELEASE_GIF_PALETTE);
+  cachedReleaseGifBuffer = enc.finish();
   return cachedReleaseGifBuffer;
 }
 
@@ -2219,16 +2354,18 @@ async function sendCastPayloadToChat(tgBase, chatId, payload, extraReplyMarkup =
     const gifBuf = getReleaseV001GifBuffer();
     const form = new FormData();
     form.append('chat_id', String(chatId));
+    form.append('width', '1280');
+    form.append('height', '720');
     form.append('caption', payload.text);
     form.append('parse_mode', 'HTML');
     form.append('reply_markup', JSON.stringify(replyMarkup));
-    form.append('animation', new Blob([gifBuf], { type: 'image/gif' }), 'acc-asis-v0.0.1.gif');
+    form.append('animation', new Blob([gifBuf], { type: 'image/gif' }), 'acc-asis-v0.0.1-hd.gif');
     const uploadRes = await invokeWithRetry(async () => {
       try {
         const r = await fetch(`${tgBase}/sendAnimation`, {
           method: 'POST',
           body: form,
-          signal: AbortSignal.timeout(20000),
+          signal: AbortSignal.timeout(25000),
         });
         return await r.json();
       } catch (e) {
