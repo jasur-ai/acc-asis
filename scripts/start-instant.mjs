@@ -1284,6 +1284,672 @@ async function tgApiCall(tgBase, method, payload = null, timeoutMs = 10000) {
   }
 }
 
+// ============================================================================
+// ANIMATSIYALI V0.0.1 TAQDIMOT GIF (Zero-dependency Pure-JS GIF89a) + /cast ENGINE
+// ============================================================================
+const RELEASE_GIF_PALETTE = [
+  0xf8fafc, // 0: bg
+  0xffffff, // 1: surface
+  0xf1f5f9, // 2: surface-alt
+  0xe2e8f0, // 3: border
+  0xcbd5e1, // 4: border-strong
+  0x0f172a, // 5: ink-dark
+  0x334155, // 6: ink-mid
+  0x64748b, // 7: muted
+  0x94a3b8, // 8: muted-light
+  0x2563eb, // 9: primary blue
+  0x1d4ed8, // 10: primary dark
+  0xeff6ff, // 11: primary soft
+  0xbfdbfe, // 12: primary border
+  0x10b981, // 13: emerald
+  0xd1fae5, // 14: emerald soft
+  0x047857, // 15: emerald text
+  0xe11d48, // 16: rose
+  0xffe4e6, // 17: rose soft
+  0xbe123c, // 18: rose text
+  0xf59e0b, // 19: amber
+  0xfef3c7, // 20: amber soft
+  0xb45309, // 21: amber text
+  0x3b82f6, // 22: sky blue
+  0xdbeafe, // 23: sky soft
+  0x6366f1, // 24: indigo
+  0xe0e7ff, // 25: indigo soft
+  0x1e293b, // 26: slate 800
+  0x0ea5e9, // 27: cyan
+  0xf43f5e, // 28: rose bright
+  0x059669, // 29: emerald 600
+  0x1e40af, // 30: blue 800
+  0x000000, // 31: black
+];
+
+const GIF_FONT_5X7 = {
+  ' ': [0, 0, 0, 0, 0, 0, 0],
+  A: [14, 17, 17, 31, 17, 17, 17],
+  B: [30, 17, 17, 30, 17, 17, 30],
+  C: [14, 17, 16, 16, 16, 17, 14],
+  D: [30, 17, 17, 17, 17, 17, 30],
+  E: [31, 16, 16, 30, 16, 16, 31],
+  F: [31, 16, 16, 30, 16, 16, 16],
+  G: [14, 17, 16, 23, 17, 17, 14],
+  H: [17, 17, 17, 31, 17, 17, 17],
+  I: [14, 4, 4, 4, 4, 4, 14],
+  J: [7, 2, 2, 2, 18, 18, 12],
+  K: [17, 18, 20, 24, 20, 18, 17],
+  L: [16, 16, 16, 16, 16, 16, 31],
+  M: [17, 27, 21, 21, 17, 17, 17],
+  N: [17, 25, 21, 19, 17, 17, 17],
+  O: [14, 17, 17, 17, 17, 17, 14],
+  P: [30, 17, 17, 30, 16, 16, 16],
+  Q: [14, 17, 17, 17, 21, 18, 13],
+  R: [30, 17, 17, 30, 20, 18, 17],
+  S: [15, 16, 16, 14, 1, 1, 30],
+  T: [31, 4, 4, 4, 4, 4, 4],
+  U: [17, 17, 17, 17, 17, 17, 14],
+  V: [17, 17, 17, 17, 17, 10, 4],
+  W: [17, 17, 17, 21, 21, 27, 17],
+  X: [17, 17, 10, 4, 10, 17, 17],
+  Y: [17, 17, 10, 4, 4, 4, 4],
+  Z: [31, 1, 2, 4, 8, 16, 31],
+  '0': [14, 17, 19, 21, 25, 17, 14],
+  '1': [4, 12, 4, 4, 4, 4, 14],
+  '2': [14, 17, 1, 6, 8, 16, 31],
+  '3': [30, 1, 1, 14, 1, 1, 30],
+  '4': [2, 6, 10, 18, 31, 2, 2],
+  '5': [31, 16, 30, 1, 1, 17, 14],
+  '6': [14, 16, 16, 30, 17, 17, 14],
+  '7': [31, 1, 2, 4, 8, 8, 8],
+  '8': [14, 17, 17, 14, 17, 17, 14],
+  '9': [14, 17, 17, 15, 1, 1, 14],
+  '.': [0, 0, 0, 0, 0, 12, 12],
+  ',': [0, 0, 0, 0, 4, 4, 8],
+  '-': [0, 0, 0, 31, 0, 0, 0],
+  ':': [0, 12, 12, 0, 12, 12, 0],
+  '/': [1, 2, 2, 4, 8, 8, 16],
+  '+': [0, 4, 4, 31, 4, 4, 0],
+  '!': [4, 4, 4, 4, 4, 0, 4],
+  "'": [4, 4, 8, 0, 0, 0, 0],
+  '(': [2, 4, 8, 8, 8, 4, 2],
+  ')': [8, 4, 2, 2, 2, 4, 8],
+  '*': [0, 0, 14, 14, 14, 0, 0],
+  '&': [12, 18, 20, 8, 21, 18, 13],
+};
+
+function encodeGif89a(width, height, frames, palette) {
+  const chunks = [];
+  const header = Buffer.alloc(13 + 32 * 3 + 19);
+  header.write('GIF89a', 0, 'ascii');
+  header.writeUInt16LE(width, 6);
+  header.writeUInt16LE(height, 8);
+  header[10] = 0xf4; // Global Color Table flag + 32 colors (size index 4)
+  header[11] = 0;
+  header[12] = 0;
+
+  let pOff = 13;
+  for (let i = 0; i < 32; i++) {
+    const rgb = palette[i] || 0;
+    header[pOff++] = (rgb >> 16) & 0xff;
+    header[pOff++] = (rgb >> 8) & 0xff;
+    header[pOff++] = rgb & 0xff;
+  }
+
+  // NETSCAPE2.0 infinite loop block
+  header[pOff++] = 0x21;
+  header[pOff++] = 0xff;
+  header[pOff++] = 0x0b;
+  header.write('NETSCAPE2.0', pOff, 'ascii');
+  pOff += 11;
+  header[pOff++] = 0x03;
+  header[pOff++] = 0x01;
+  header.writeUInt16LE(0, pOff);
+  pOff += 2;
+  header[pOff++] = 0x00;
+  chunks.push(header);
+
+  const lzwTable = new Int32Array(4096 * 32);
+
+  for (const frame of frames) {
+    const gce = Buffer.alloc(19);
+    gce[0] = 0x21;
+    gce[1] = 0xf9;
+    gce[2] = 0x04;
+    gce[3] = 0x04; // disposal 1
+    gce.writeUInt16LE(frame.delayCs || 14, 4);
+    gce[6] = 0x00;
+    gce[7] = 0x00;
+    // Image Descriptor
+    gce[8] = 0x2c;
+    gce.writeUInt16LE(0, 9);
+    gce.writeUInt16LE(0, 11);
+    gce.writeUInt16LE(width, 13);
+    gce.writeUInt16LE(height, 15);
+    gce[17] = 0x00;
+    gce[18] = 0x05; // LZW minimum code size = 5
+    chunks.push(gce);
+
+    const minBits = 5;
+    const clearCode = 32;
+    const eoiCode = 33;
+    let codeSize = minBits + 1;
+    let nextCode = eoiCode + 1;
+    lzwTable.fill(-1);
+
+    const packedBytes = [];
+    let curByte = 0;
+    let curBits = 0;
+    const writeBits = (code, bits) => {
+      curByte |= code << curBits;
+      curBits += bits;
+      while (curBits >= 8) {
+        packedBytes.push(curByte & 0xff);
+        curByte >>= 8;
+        curBits -= 8;
+      }
+    };
+
+    writeBits(clearCode, codeSize);
+    const px = frame.pixels;
+    let prefix = px[0] & 31;
+
+    for (let i = 1; i < px.length; i++) {
+      const c = px[i] & 31;
+      const key = (prefix << 5) | c;
+      const existing = lzwTable[key];
+      if (existing !== -1) {
+        prefix = existing;
+      } else {
+        writeBits(prefix, codeSize);
+        if (nextCode < 4096) {
+          lzwTable[key] = nextCode++;
+          if (nextCode > 1 << codeSize && codeSize < 12) {
+            codeSize++;
+          }
+        } else {
+          writeBits(clearCode, codeSize);
+          lzwTable.fill(-1);
+          codeSize = minBits + 1;
+          nextCode = eoiCode + 1;
+        }
+        prefix = c;
+      }
+    }
+
+    writeBits(prefix, codeSize);
+    writeBits(eoiCode, codeSize);
+    if (curBits > 0) packedBytes.push(curByte & 0xff);
+
+    // Emit GIF sub-blocks (max 255 bytes each) + block terminator 0x00
+    const subChunks = [];
+    for (let off = 0; off < packedBytes.length; off += 255) {
+      const len = Math.min(255, packedBytes.length - off);
+      const blk = Buffer.allocUnsafe(len + 1);
+      blk[0] = len;
+      for (let j = 0; j < len; j++) blk[j + 1] = packedBytes[off + j];
+      subChunks.push(blk);
+    }
+    subChunks.push(Buffer.from([0x00]));
+    chunks.push(Buffer.concat(subChunks));
+  }
+
+  chunks.push(Buffer.from([0x3b]));
+  return Buffer.concat(chunks);
+}
+
+let cachedReleaseGifBuffer = null;
+let cachedReleaseGifFileId = '';
+const pendingCastMap = new Map();
+
+function getReleaseV001GifBuffer() {
+  if (cachedReleaseGifBuffer) return cachedReleaseGifBuffer;
+
+  const W = 480;
+  const H = 280;
+
+  const makeCanvas = (bg = 0) => {
+    const px = new Uint8Array(W * H);
+    px.fill(bg);
+    const fillRect = (x, y, w, h, col) => {
+      const x0 = Math.max(0, Math.round(x));
+      const y0 = Math.max(0, Math.round(y));
+      const x1 = Math.min(W, Math.round(x + w));
+      const y1 = Math.min(H, Math.round(y + h));
+      for (let ry = y0; ry < y1; ry++) {
+        px.fill(col, ry * W + x0, ry * W + x1);
+      }
+    };
+    const drawRoundBox = (x, y, w, h, fillCol, borderCol = -1) => {
+      const x0 = Math.round(x);
+      const y0 = Math.round(y);
+      const rw = Math.round(w);
+      const rh = Math.round(h);
+      if (rw < 4 || rh < 4) return;
+      if (fillCol < 0) {
+        if (borderCol >= 0) {
+          fillRect(x0 + 1, y0, rw - 2, 2, borderCol);
+          fillRect(x0 + 1, y0 + rh - 2, rw - 2, 2, borderCol);
+          fillRect(x0, y0 + 1, 2, rh - 2, borderCol);
+          fillRect(x0 + rw - 2, y0 + 1, 2, rh - 2, borderCol);
+        }
+        return;
+      }
+      if (borderCol >= 0) {
+        fillRect(x0 + 2, y0, rw - 4, rh, borderCol);
+        fillRect(x0, y0 + 2, rw, rh - 4, borderCol);
+        fillRect(x0 + 1, y0 + 1, rw - 2, rh - 2, borderCol);
+        fillRect(x0 + 2, y0 + 1, rw - 4, rh - 2, fillCol);
+        fillRect(x0 + 1, y0 + 2, rw - 2, rh - 4, fillCol);
+      } else {
+        fillRect(x0 + 2, y0, rw - 4, rh, fillCol);
+        fillRect(x0, y0 + 2, rw, rh - 4, fillCol);
+        fillRect(x0 + 1, y0 + 1, rw - 2, rh - 2, fillCol);
+      }
+    };
+    const drawText = (str, x, y, col, scale = 1) => {
+      const clean = String(str || '')
+        .toUpperCase()
+        .replace(/[‘’`ʻʼ]/g, "'")
+        .replace(/[•·]/g, '*');
+      let cx = Math.round(x);
+      const cy = Math.round(y);
+      for (let i = 0; i < clean.length; i++) {
+        const glyph = GIF_FONT_5X7[clean[i]] || GIF_FONT_5X7[' '];
+        for (let row = 0; row < 7; row++) {
+          const bits = glyph[row];
+          if (!bits) continue;
+          for (let colBit = 0; colBit < 5; colBit++) {
+            if ((bits >> (4 - colBit)) & 1) {
+              fillRect(cx + colBit * scale, cy + row * scale, scale, scale, col);
+            }
+          }
+        }
+        cx += 6 * scale;
+      }
+    };
+    const textWidth = (str, scale = 1) => Math.max(0, String(str || '').length * 6 * scale - scale);
+    const drawCentered = (str, cx, y, col, scale = 1) => {
+      drawText(str, cx - textWidth(str, scale) / 2, y, col, scale);
+    };
+    const drawBrandHeader = (badgeCount = 0, stepProgress = 1) => {
+      fillRect(0, 0, W, 38, 1);
+      fillRect(0, 38, W, 1, 3);
+      drawRoundBox(14, 7, 24, 24, 9);
+      drawText('A', 21, 12, 1, 2);
+      drawText('ACC.ASIS', 44, 13, 5, 2);
+      fillRect(140, 12, 34, 15, 11);
+      drawRoundBox(140, 11, 38, 16, 11, 12);
+      drawText('V0.0.1', 145, 16, 9, 1);
+
+      drawRoundBox(258, 9, 64, 20, 2, 3);
+      drawText('KALENDAR', 266, 16, 5, 1);
+
+      drawRoundBox(328, 9, 76, 20, badgeCount > 0 ? 11 : 2, badgeCount > 0 ? 9 : 3);
+      drawText(`ESLATMA ${badgeCount}`, 335, 16, badgeCount > 0 ? 9 : 5, 1);
+
+      drawRoundBox(410, 9, 56, 20, 2, 3);
+      drawText('PROFIL', 420, 16, 5, 1);
+
+      fillRect(0, 37, Math.round(W * stepProgress), 2, 9);
+    };
+
+    return { px, fillRect, drawRoundBox, drawText, drawCentered, drawBrandHeader };
+  };
+
+  const frames = [];
+
+  // SCENE 1 (9 frames): Hero Reveal — "acc.asis v0.0.1 • Akkaunt ulash shart emas"
+  for (let f = 0; f < 9; f++) {
+    const c = makeCanvas(0);
+    c.drawRoundBox(18, 16, W - 36, H - 32, 1, 3);
+    c.fillRect(18, 16, W - 36, 4, 9);
+
+    c.drawRoundBox(162, 36, 156, 22, 11, 12);
+    c.drawCentered('ACC.ASIS * V0.0.1', W / 2, 43, 9, 1);
+
+    const barW = Math.min(260, Math.round(((f + 1) / 5) * 260));
+    c.drawCentered('BARCHA IMKONIYATLAR', W / 2, 74, 5, 2);
+    c.drawCentered('BITTA OCHIQ OQIMDA', W / 2, 95, 9, 2);
+    c.fillRect(W / 2 - barW / 2, 116, barW, 3, 9);
+
+    if (f >= 2) {
+      const badgeCol = f % 2 === 0 ? 14 : 13;
+      const txtCol = f % 2 === 0 ? 15 : 1;
+      c.drawRoundBox(108, 134, 264, 28, badgeCol, 13);
+      c.drawCentered('ENDI AKKAUNT ULASH SHART EMAS!', W / 2, 144, txtCol, 1);
+    }
+
+    const pills = [
+      { label: "5 YO'NALISH", sub: 'TADBIR * GRANT', bg: 11, bd: 12, col: 9 },
+      { label: 'AQLLI QIDIRUV', sub: 'SANA * MAVZU', bg: 25, bd: 24, col: 24 },
+      { label: 'KALENDAR', sub: 'BOT ESLATMA', bg: 14, bd: 13, col: 15 },
+    ];
+    for (let i = 0; i < pills.length; i++) {
+      if (f < i + 3) continue;
+      const px0 = 36 + i * 140;
+      const py0 = f === i + 3 ? 192 : 182;
+      const p = pills[i];
+      c.drawRoundBox(px0, py0, 128, 52, p.bg, p.bd);
+      c.drawCentered(p.label, px0 + 64, py0 + 15, p.col, 1);
+      c.drawCentered(p.sub, px0 + 64, py0 + 31, 6, 1);
+    }
+
+    frames.push({ pixels: c.px, delayCs: f === 8 ? 44 : 15 });
+  }
+
+  // SCENE 2 (11 frames): Live App — Typing Search + Tabs + Deadline vs Event Date Cards
+  const searchQuery = 'HACKATHON';
+  for (let f = 0; f < 11; f++) {
+    const c = makeCanvas(0);
+    c.drawBrandHeader(0, (f + 1) / 11);
+
+    // Search + Filter Panel
+    c.drawRoundBox(14, 48, 452, 54, 1, 3);
+    c.drawRoundBox(22, 55, 294, 22, 2, 3);
+    const typedLen = Math.min(searchQuery.length, f + 1);
+    const typedStr = searchQuery.slice(0, typedLen) + (f % 2 === 0 ? 'I' : '');
+    c.drawText('Q:', 30, 62, 7, 1);
+    c.drawText(typedStr, 46, 62, 5, 1);
+
+    c.drawRoundBox(322, 55, 68, 22, 2, 3);
+    c.drawCentered('BARCHA VAQT', 356, 62, 6, 1);
+    c.drawRoundBox(396, 55, 62, 22, 9);
+    c.drawCentered('YANGILASH', 427, 62, 1, 1);
+
+    // 5 Module tabs
+    const tabs = ['BARCHASI', 'TADBIRLAR', 'ILMIY', 'GRANT', 'MUSOBAQA'];
+    let tx = 22;
+    for (let ti = 0; ti < tabs.length; ti++) {
+      const tw = tabs[ti].length * 6 + 14;
+      const active = (f >= 6 && ti === 4) || (f < 6 && ti === 0);
+      c.drawRoundBox(tx, 82, tw, 15, active ? 9 : 2, active ? 9 : 3);
+      c.drawText(tabs[ti], tx + 7, 86, active ? 1 : 6, 1);
+      tx += tw + 6;
+    }
+
+    // Feed Cards showing Deadline vs O'tadigan kun separation
+    const cards = [
+      {
+        badge: 'HACKATHON',
+        title: 'AI & FINTECH OPEN HACKATHON 2026',
+        chips: [
+          { txt: 'DEADLINE: 25-NOY', bg: 17, bd: 16, col: 18 },
+          { txt: "O'TADIGAN KUN: 18-DEK", bg: 11, bd: 12, col: 9 },
+        ],
+        days: '12 KUN',
+        dayCol: 19,
+        btn: 'ESLATMA',
+      },
+      {
+        badge: 'MAQOLA',
+        title: 'RESPUBLIKA ILMIY KONFERENSIYASI',
+        chips: [
+          { txt: 'DEADLINE: 30-NOY', bg: 17, bd: 16, col: 18 },
+          { txt: 'TEKIN * OAK', bg: 14, bd: 13, col: 15 },
+        ],
+        days: '17 KUN',
+        dayCol: 7,
+        btn: 'ESLATMA',
+      },
+      {
+        badge: 'GRANT',
+        title: 'ERASMUS+ XALQARO STIPENDIYA',
+        chips: [
+          { txt: 'DEADLINE: 10-DEK', bg: 17, bd: 16, col: 18 },
+          { txt: "TO'LIQ QOPLANADI", bg: 14, bd: 13, col: 15 },
+        ],
+        days: '27 KUN',
+        dayCol: 7,
+        btn: 'ESLATMA',
+      },
+    ];
+
+    for (let ci = 0; ci < cards.length; ci++) {
+      if (f < ci * 2) continue;
+      const card = cards[ci];
+      const slideShift = f === ci * 2 ? 12 : 0;
+      const cy = 110 + ci * 54 + slideShift;
+      c.drawRoundBox(14, cy, 452, 48, 1, 3);
+      c.drawRoundBox(22, cy + 8, 72, 18, 11, 12);
+      c.drawCentered(card.badge, 58, cy + 14, 9, 1);
+
+      c.drawText(card.title, 102, cy + 9, 5, 1);
+
+      let cx = 102;
+      for (const ch of card.chips) {
+        const cw = ch.txt.length * 6 + 10;
+        c.drawRoundBox(cx, cy + 25, cw, 15, ch.bg, ch.bd);
+        c.drawText(ch.txt, cx + 5, cy + 29, ch.col, 1);
+        cx += cw + 6;
+      }
+
+      c.drawText(card.days, 362, cy + 11, card.dayCol, 1);
+      c.drawRoundBox(404, cy + 12, 54, 22, 2, 3);
+      c.drawCentered(card.btn, 431, cy + 20, 5, 1);
+    }
+
+    frames.push({ pixels: c.px, delayCs: f === 10 ? 36 : 16 });
+  }
+
+  // SCENE 3 (8 frames): Save Reminder + Personal Preferences + Tavsiya Banner
+  for (let f = 0; f < 8; f++) {
+    const c = makeCanvas(0);
+    const saved = f >= 2;
+    c.drawBrandHeader(saved ? 1 : 0, 1);
+
+    // Highlighted top card
+    c.drawRoundBox(14, 50, 452, 58, 1, saved ? 9 : 3);
+    c.drawRoundBox(22, 60, 72, 18, 11, 12);
+    c.drawCentered('HACKATHON', 58, 66, 9, 1);
+    c.drawText('AI & FINTECH OPEN HACKATHON 2026', 102, 61, 5, 1);
+    c.drawRoundBox(102, 79, 108, 16, 17, 16);
+    c.drawText('DEADLINE: 25-NOY', 108, 84, 18, 1);
+    c.drawRoundBox(216, 79, 134, 16, 11, 12);
+    c.drawText("O'TADIGAN KUN: 18-DEK", 222, 84, 9, 1);
+
+    c.drawRoundBox(396, 66, 62, 24, saved ? 9 : 2, saved ? 9 : 3);
+    c.drawCentered(saved ? 'SAQLANDI' : 'ESLATMA', 427, 75, saved ? 1 : 5, 1);
+
+    if (f === 1) {
+      // Tap ripple indicator on Eslatma button
+      c.drawRoundBox(392, 62, 70, 32, -1, 19);
+    }
+
+    // 3 Feature Mini-Cards
+    const feats = [
+      { title: 'SHAXSIY PROFIL', sub: "PAPKA & BO'LIM TANLASH", col: 9, bg: 11, bd: 12 },
+      { title: 'KANAL TAVSIYA', sub: "YANGI MANBA QO'SHISH", col: 15, bg: 14, bd: 13 },
+      { title: 'BOT ESLATMA', sub: 'MUDDATDAN OLDIN XABAR', col: 21, bg: 20, bd: 19 },
+    ];
+    for (let i = 0; i < feats.length; i++) {
+      if (f < i + 1) continue;
+      const fx = 14 + i * 153;
+      const fy = 122;
+      const ft = feats[i];
+      c.drawRoundBox(fx, fy, 146, 62, 1, 3);
+      c.drawRoundBox(fx + 10, fy + 10, 126, 20, ft.bg, ft.bd);
+      c.drawCentered(ft.title, fx + 73, fy + 17, ft.col, 1);
+      c.drawCentered(ft.sub, fx + 73, fy + 40, 6, 1);
+    }
+
+    // Bottom Callout Banner
+    const bannerY = f < 3 ? 236 : 202;
+    c.drawRoundBox(14, bannerY, 452, 62, 9, 10);
+    c.drawCentered('ACC.ASIS V0.0.1 * LOGINSIZ * SHAXSIY FILTRLAR', W / 2, bannerY + 17, 1, 1);
+    c.drawCentered('HOZIROQ MINI APPNI OCHIB SINAB KORING', W / 2, bannerY + 37, 23, 1);
+
+    frames.push({ pixels: c.px, delayCs: f === 7 ? 75 : 18 });
+  }
+
+  cachedReleaseGifBuffer = encodeGif89a(W, H, frames, RELEASE_GIF_PALETTE);
+  return cachedReleaseGifBuffer;
+}
+
+function buildReleaseV001Caption() {
+  return [
+    `<b>acc.asis v0.0.1 — Yangi Ochiq Talqin!</b>`,
+    ``,
+    `• <b>Akkaunt ulash shart emas:</b> Endi telefon raqam, SMS kod va 2FA parolsiz darhol foydalanasiz.`,
+    `• <b>Aniq Deadline va O‘tadigan kun:</b> Qabul muddati hamda tadbir sanasi alohida ajratiladi.`,
+    `• <b>Aqlli Qidiruv va Filtr:</b> Mavzu, muddat, bepul/onlayn shartlari va sana bo‘yicha tezkor qidiruv.`,
+    `• <b>Shaxsiy Profil va Kalendar:</b> Kerakli papka/yo‘nalishlar har kimda o‘zi uchun saqlanadi, eslatmalar botga keladi.`,
+    `• <b>Tavsiya bo‘limi:</b> Foydali kanal yoki guruhlarni ilovadan to‘g‘ridan-to‘g‘ri taklif qiling.`,
+    ``,
+    `Pastdagi tugma orqali Mini Appni ochib ko‘ring.`,
+  ].join('\n');
+}
+
+function collectAllBroadcastChatIds(db) {
+  const ids = new Set();
+  const addIfNumeric = (val) => {
+    const clean = String(val || '').replace(/^tg_/, '').trim();
+    if (/^\d{5,15}$/.test(clean)) ids.add(clean);
+  };
+  for (const id of Object.keys(db?.botVisitors || {})) addIfNumeric(id);
+  for (const [k, reg] of Object.entries(db?.userRegistry || {})) {
+    addIfNumeric(k);
+    addIfNumeric(reg?.telegramId);
+  }
+  for (const [k, u] of Object.entries(db?.users || {})) {
+    addIfNumeric(k);
+    addIfNumeric(u?.session?.telegramId);
+  }
+  for (const [k, th] of Object.entries(db?.contactThreads || {})) {
+    addIfNumeric(k);
+    addIfNumeric(th?.userTelegramId);
+  }
+  for (const s of db?.suggestions || []) {
+    addIfNumeric(s?.telegramId);
+  }
+  return Array.from(ids);
+}
+
+async function sendCastPayloadToChat(tgBase, chatId, payload, extraReplyMarkup = null) {
+  const replyMarkup = extraReplyMarkup || {
+    inline_keyboard: [[{ text: 'acc.asis Mini Appni Ochish', web_app: { url: PUBLIC_MINI_APP_URL } }]],
+  };
+
+  const invokeWithRetry = async (fn) => {
+    let res = await fn();
+    const retryAfter = Number(res?.parameters?.retry_after || 0);
+    if (!res?.ok && res?.error_code === 429 && retryAfter > 0 && retryAfter <= 10) {
+      await new Promise((r) => setTimeout(r, (retryAfter + 0.5) * 1000));
+      res = await fn();
+    }
+    return res;
+  };
+
+  if (payload.kind === 'v001_animation') {
+    if (cachedReleaseGifFileId) {
+      const fastRes = await invokeWithRetry(() =>
+        tgApiCall(
+          tgBase,
+          'sendAnimation',
+          {
+            chat_id: chatId,
+            animation: cachedReleaseGifFileId,
+            caption: payload.text,
+            parse_mode: 'HTML',
+            reply_markup: replyMarkup,
+          },
+          12000
+        )
+      );
+      if (fastRes?.ok) return fastRes;
+      if (/file|wrong/i.test(String(fastRes?.description || ''))) cachedReleaseGifFileId = '';
+      else return fastRes;
+    }
+
+    const gifBuf = getReleaseV001GifBuffer();
+    const form = new FormData();
+    form.append('chat_id', String(chatId));
+    form.append('caption', payload.text);
+    form.append('parse_mode', 'HTML');
+    form.append('reply_markup', JSON.stringify(replyMarkup));
+    form.append('animation', new Blob([gifBuf], { type: 'image/gif' }), 'acc-asis-v0.0.1.gif');
+    const uploadRes = await invokeWithRetry(async () => {
+      try {
+        const r = await fetch(`${tgBase}/sendAnimation`, {
+          method: 'POST',
+          body: form,
+          signal: AbortSignal.timeout(20000),
+        });
+        return await r.json();
+      } catch (e) {
+        return { ok: false, description: e.message };
+      }
+    });
+    if (uploadRes?.ok) {
+      const animId = uploadRes.result?.animation?.file_id || uploadRes.result?.document?.file_id || '';
+      if (animId) cachedReleaseGifFileId = animId;
+    }
+    return uploadRes;
+  }
+
+  if (payload.kind === 'animation') {
+    return invokeWithRetry(() =>
+      tgApiCall(tgBase, 'sendAnimation', {
+        chat_id: chatId,
+        animation: payload.fileId,
+        ...(payload.text ? { caption: payload.text, parse_mode: 'HTML' } : {}),
+        reply_markup: replyMarkup,
+      })
+    );
+  }
+  if (payload.kind === 'photo') {
+    return invokeWithRetry(() =>
+      tgApiCall(tgBase, 'sendPhoto', {
+        chat_id: chatId,
+        photo: payload.fileId,
+        ...(payload.text ? { caption: payload.text, parse_mode: 'HTML' } : {}),
+        reply_markup: replyMarkup,
+      })
+    );
+  }
+  if (payload.kind === 'video') {
+    return invokeWithRetry(() =>
+      tgApiCall(tgBase, 'sendVideo', {
+        chat_id: chatId,
+        video: payload.fileId,
+        ...(payload.text ? { caption: payload.text, parse_mode: 'HTML' } : {}),
+        reply_markup: replyMarkup,
+      })
+    );
+  }
+
+  return invokeWithRetry(() =>
+    tgApiCall(tgBase, 'sendMessage', {
+      chat_id: chatId,
+      text: payload.text,
+      parse_mode: 'HTML',
+      disable_web_page_preview: true,
+      reply_markup: replyMarkup,
+    })
+  );
+}
+
+async function executeBroadcastCast(tgBase, adminChatId, payload) {
+  const db = loadAllUsersDb();
+  const recipients = collectAllBroadcastChatIds(db);
+  let sent = 0;
+  let failed = 0;
+
+  for (const targetId of recipients) {
+    const res = await sendCastPayloadToChat(tgBase, targetId, payload);
+    if (res?.ok) sent++;
+    else failed++;
+    await new Promise((r) => setTimeout(r, 65));
+  }
+
+  await tgApiCall(tgBase, 'sendMessage', {
+    chat_id: adminChatId,
+    text: [
+      `<b>Broadcast (/cast) yakunlandi</b>`,
+      `• Jami foydalanuvchilar: <b>${recipients.length} kishi</b>`,
+      `• Yetkazildi: <b>${sent} ta</b>`,
+      ...(failed > 0 ? [`• Yetkazilmadi (bot bloklangan/yopiq): <b>${failed} ta</b>`] : []),
+    ].join('\n'),
+    parse_mode: 'HTML',
+  });
+}
+
 async function sendFullWelcomeWithPhoto(tgBase, chatId, safeName, replyMarkup, isAdmin = false) {
   const fullWelcomeHtml = [
     `<b>acc.asis — Telegram Insight Agent</b>`,
@@ -1808,6 +2474,118 @@ async function handleBotUpdate(tgBase, upd) {
       return;
     }
 
+    if (cmd === '/cast' || cmd === '/broadcast') {
+      if (!isSenderAdmin) {
+        await tgApiCall(tgBase, 'sendMessage', {
+          chat_id: chatId,
+          text: 'Ushbu buyruq faqat Admin uchun.',
+        });
+        return;
+      }
+
+      const castBody = text.replace(/^\/\S+(?:\s+|$)/, '').trim();
+      const replied = msg.reply_to_message || null;
+
+      if (!castBody && !replied) {
+        await tgApiCall(tgBase, 'sendMessage', {
+          chat_id: chatId,
+          text: [
+            `<b>/cast — Barcha Foydalanuvchilarga Xabar Yuborish</b>`,
+            ``,
+            `• <code>/cast v0.0.1</code> — Animatsiyali v0.0.1 reliz xabarini ko‘rish va yuborish`,
+            `• <code>/cast test</code> — v0.0.1 animatsiyasini faqat o‘zingizga sinab ko‘rish`,
+            `• <code>/cast Matn...</code> — Istalgan matnli e’lonni hammaga tarqatish`,
+            `• <b>Media tarqatish:</b> Rasm, GIF yoki video xabarga reply qilib <code>/cast [izoh]</code> yozing.`,
+          ].join('\n'),
+          parse_mode: 'HTML',
+          reply_markup: {
+            inline_keyboard: [[{ text: 'v0.0.1 animatsiyasini tayyorlash', callback_data: 'cast_prep_v001' }]],
+          },
+        });
+        return;
+      }
+
+      if (!replied && /^(?:test|preview|v0\.0\.1\s+test|release\s+test)$/i.test(castBody)) {
+        const previewRes = await sendCastPayloadToChat(tgBase, chatId, {
+          kind: 'v001_animation',
+          text: buildReleaseV001Caption(),
+        });
+        if (!previewRes?.ok) {
+          await tgApiCall(tgBase, 'sendMessage', {
+            chat_id: chatId,
+            text: `Preview yuborishda xatolik: ${previewRes?.description || 'Noma’lum xato'}`,
+          });
+        } else {
+          await tgApiCall(tgBase, 'sendMessage', {
+            chat_id: chatId,
+            text: `Bu faqat test ko‘rinishi (boshqalarga yuborilmadi). Hammaga tarqatish uchun <code>/cast v0.0.1</code> yozing.`,
+            parse_mode: 'HTML',
+          });
+        }
+        return;
+      }
+
+      let payload = null;
+      if (replied) {
+        const rawCaption = castBody || replied.caption || replied.text || '';
+        const htmlText = escapeTgHtml(rawCaption);
+        if (replied.animation?.file_id) {
+          payload = { kind: 'animation', fileId: replied.animation.file_id, text: htmlText };
+        } else if (Array.isArray(replied.photo) && replied.photo.length > 0) {
+          payload = { kind: 'photo', fileId: replied.photo[replied.photo.length - 1].file_id, text: htmlText };
+        } else if (replied.video?.file_id) {
+          payload = { kind: 'video', fileId: replied.video.file_id, text: htmlText };
+        } else if (rawCaption) {
+          payload = { kind: 'text', text: htmlText };
+        }
+      } else if (/^(?:v0\.0\.1|0\.0\.1|release|yangilanish)$/i.test(castBody)) {
+        payload = { kind: 'v001_animation', text: buildReleaseV001Caption() };
+      } else {
+        payload = { kind: 'text', text: escapeTgHtml(castBody) };
+      }
+
+      if (!payload) {
+        await tgApiCall(tgBase, 'sendMessage', {
+          chat_id: chatId,
+          text: 'Tarqatish uchun matn yoki qo‘llab-quvvatlanadigan media (rasm, GIF, video) topilmadi.',
+        });
+        return;
+      }
+
+      const nowMs = Date.now();
+      for (const [k, v] of pendingCastMap.entries()) {
+        if (nowMs - (v?.createdAt || 0) > 30 * 60 * 1000) pendingCastMap.delete(k);
+      }
+      const castId = `c_${nowMs}_${Math.random().toString(36).slice(2, 6)}`;
+      pendingCastMap.set(castId, { payload, createdAt: nowMs });
+
+      const previewRes = await sendCastPayloadToChat(tgBase, chatId, payload);
+      if (!previewRes?.ok) {
+        pendingCastMap.delete(castId);
+        await tgApiCall(tgBase, 'sendMessage', {
+          chat_id: chatId,
+          text: `Namuna yaratishda xatolik: ${previewRes?.description || 'Noma’lum xato'}`,
+        });
+        return;
+      }
+
+      const recipientsCount = collectAllBroadcastChatIds(loadAllUsersDb()).length;
+      await tgApiCall(tgBase, 'sendMessage', {
+        chat_id: chatId,
+        text: `Yuqoridagi ko‘rinishda <b>${recipientsCount} ta</b> foydalanuvchiga yuborilsinmi?`,
+        parse_mode: 'HTML',
+        reply_markup: {
+          inline_keyboard: [
+            [
+              { text: `Barchaga yuborish (${recipientsCount} kishi)`, callback_data: `cast_confirm:${castId}` },
+              { text: 'Bekor qilish', callback_data: `cast_cancel:${castId}` },
+            ],
+          ],
+        },
+      });
+      return;
+    }
+
     if (cmd === '/security' || cmd === '/2fa') {
       if (!isSenderAdmin) {
         await tgApiCall(tgBase, 'sendMessage', {
@@ -1972,7 +2750,10 @@ async function handleBotUpdate(tgBase, upd) {
           `• /tavsiya — Kanal, guruh yoki to‘plam tavsiya qilish`,
           `• /contact — Muallif bilan bog‘lanish`,
           `• /modules — 5 ta yo‘nalish haqida`,
-          ...(isSenderAdmin ? [`• /security — Maxfiylik va xavfsizlik kafolati (Admin)`] : []),
+          ...(isSenderAdmin ? [
+            `• /security — Maxfiylik va xavfsizlik kafolati (Admin)`,
+            `• /cast — Barcha foydalanuvchilarga e’lon tarqatish (Admin)`,
+          ] : []),
           `• /help — Yordam oynasi`,
         ].join('\n'),
         parse_mode: 'HTML',
@@ -2097,6 +2878,65 @@ async function handleBotUpdate(tgBase, upd) {
           ],
         },
       });
+    } else if (chatId && cq.data === 'cast_prep_v001') {
+      if (!isCqAdmin) {
+        await tgApiCall(tgBase, 'sendMessage', { chat_id: chatId, text: 'Ushbu bo‘lim faqat Admin uchun.' });
+      } else {
+        const nowMs = Date.now();
+        const castId = `c_${nowMs}_${Math.random().toString(36).slice(2, 6)}`;
+        const payload = { kind: 'v001_animation', text: buildReleaseV001Caption() };
+        pendingCastMap.set(castId, { payload, createdAt: nowMs });
+        const previewRes = await sendCastPayloadToChat(tgBase, chatId, payload);
+        if (!previewRes?.ok) {
+          pendingCastMap.delete(castId);
+          await tgApiCall(tgBase, 'sendMessage', {
+            chat_id: chatId,
+            text: `Namuna yaratishda xatolik: ${previewRes?.description || 'Noma’lum xato'}`,
+          });
+        } else {
+          const recipientsCount = collectAllBroadcastChatIds(loadAllUsersDb()).length;
+          await tgApiCall(tgBase, 'sendMessage', {
+            chat_id: chatId,
+            text: `Yuqoridagi ko‘rinishda <b>${recipientsCount} ta</b> foydalanuvchiga yuborilsinmi?`,
+            parse_mode: 'HTML',
+            reply_markup: {
+              inline_keyboard: [
+                [
+                  { text: `Barchaga yuborish (${recipientsCount} kishi)`, callback_data: `cast_confirm:${castId}` },
+                  { text: 'Bekor qilish', callback_data: `cast_cancel:${castId}` },
+                ],
+              ],
+            },
+          });
+        }
+      }
+    } else if (chatId && cq.data.startsWith('cast_cancel:')) {
+      if (isCqAdmin) {
+        const cid = cq.data.slice('cast_cancel:'.length);
+        pendingCastMap.delete(cid);
+        await tgApiCall(tgBase, 'sendMessage', { chat_id: chatId, text: 'Tarqatish bekor qilindi.' });
+      }
+    } else if (chatId && cq.data.startsWith('cast_confirm:')) {
+      if (!isCqAdmin) {
+        await tgApiCall(tgBase, 'sendMessage', { chat_id: chatId, text: 'Ushbu bo‘lim faqat Admin uchun.' });
+      } else {
+        const cid = cq.data.slice('cast_confirm:'.length);
+        const entry = pendingCastMap.get(cid);
+        if (!entry) {
+          await tgApiCall(tgBase, 'sendMessage', {
+            chat_id: chatId,
+            text: 'Bu tarqatish muddati tugagan yoki allaqachon yuborilgan. Qaytadan /cast buyrug‘ini yozing.',
+          });
+        } else {
+          pendingCastMap.delete(cid);
+          const totalRec = collectAllBroadcastChatIds(loadAllUsersDb()).length;
+          await tgApiCall(tgBase, 'sendMessage', {
+            chat_id: chatId,
+            text: `Tarqatish boshlandi (${totalRec} ta foydalanuvchi)...`,
+          });
+          await executeBroadcastCast(tgBase, chatId, entry.payload);
+        }
+      }
     } else if (chatId && cq.data === 'show_security') {
       if (!isCqAdmin) {
         await tgApiCall(tgBase, 'sendMessage', {
@@ -2815,6 +3655,15 @@ async function handleRequest(req, res) {
       res.writeHead(200, { 'Content-Type': 'image/jpeg' });
       return res.end(fs.readFileSync(bannerDest));
     }
+  }
+
+  if (url.pathname === '/api/release-animation.gif' && req.method === 'GET') {
+    const gifBuf = getReleaseV001GifBuffer();
+    res.writeHead(200, {
+      'Content-Type': 'image/gif',
+      'Cache-Control': 'public, max-age=3600',
+    });
+    return res.end(gifBuf);
   }
 
   const readJson = () =>
